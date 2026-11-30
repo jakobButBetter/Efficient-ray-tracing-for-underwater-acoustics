@@ -166,13 +166,14 @@ function flat_reflection_callback(; save_positions = (true, true))
         P_theta = SVector(u[13], u[14], u[15])
         P_phi   = SVector(u[16], u[17], u[18])
 
-        phase     = u[19] + hit_phase_shift(env.topo, x)
-        prev_sign = u[20]
+        phase      = u[19] + hit_phase_shift(env.topo, x)
+        n_caustics = u[20]
+        prev_sign  = u[21]
 
         s_pre = sign(ray_tube_area(u))
         if s_pre != 0.0
             if prev_sign != 0.0 && s_pre != prev_sign
-                phase -= pi / 2
+                n_caustics += 1.0
             end
             new_prev_sign = -s_pre
         else
@@ -192,7 +193,7 @@ function flat_reflection_callback(; save_positions = (true, true))
 
         integrator.u = vcat(
             x, p_new, q_theta_new, q_phi_new, P_theta_new, P_phi_new,
-            SVector(phase, new_prev_sign)
+            SVector(phase, n_caustics, new_prev_sign)
         )
     end
 

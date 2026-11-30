@@ -1,28 +1,24 @@
 include("ray_tracing.jl")
 
+if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this is main
+    H      = 200.0
+    top    = Boundary(x -> x[3],     PressureRelease())
+    bottom = Boundary(x -> H - x[3], Rigid())
+    domain = Domain(top, bottom)
 
-
-if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this is main   
-    seafloor     = FlatBottom(200.0)
-    x0           = SVector(0.0, 0.0, 150.0)
-
+    x0         = SVector(0.0, 0.0, 150.0)
     theta, phi = 0.05, 0.0
 
     use_n2 = true
     model  = use_n2 ? N2LinearSoundSpeed(1480.0, 1) : LinearSoundSpeed(1480.0, 1)
-    env_A  = Environment(model, seafloor)
+    env_A  = Environment(model, domain)
 
     c_src = sound_speed(env_A.ssp, x0)
-    normals = [
-        SVector(0.0, 0.0, -1.0), 
-        SVector(0.0, 0.0,  1.0)  
-    ]
-    offsets = [0.0, env_A.topo.max_depth]
-    
-    g_waveguide(x) = min(x[3], env_A.topo.max_depth - x[3])
-    cb_reflection = flat_reflection_callback(g_waveguide)
-    cb_caustic = caustic_callback()
-    cb_func = CallbackSet(cb_caustic, cb_reflection)
+
+    cb_reflection = flat_reflection_callback()
+    cb_caustic    = caustic_callback()
+    cb_func       = CallbackSet(cb_caustic, cb_reflection)
+
     u0      = launch(env_A, x0, theta, phi)
     # tspan   = (0.0, 2.4)
     # tspan   = (0.0, 6.4)
@@ -66,7 +62,6 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
         return SVector(r * cos(phi), r * sin(phi), zc + R * cos(alpha))
     end
 
- 
     # Absolute position error (m) at time t for a solve with relative tolerance tol
     function circle_err(tol, t)
         prob  = remake(prob_A; tspan = (0.0, t))
@@ -75,7 +70,7 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
         return norm(x_num - exact_position(t, theta))
     end
 
-    t_check = 0.35   # must be before the first bottom reflection 
+    t_check = 0.35   # must be before the first bottom reflection
 
     function exact_position_n2(t, theta)
         c0, g = model.c0, model.g
@@ -101,10 +96,8 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
     println("1.a position error at t = $t_check s (m) for c linear: ", circle_err(1e-10, t_check))
     println("1.b position error at t = $t_check s (m) for 1/c^2 linear: ", circle_err_n2(1e-10, t_check))
 
-
     eik = [norm(u[4:6]) * sound_speed(model, SVector(u[1], u[2], u[3])) - 1 for u in sol.u]
     println("2. max | |p|c - 1 |: ", maximum(abs, eik))
-
 
     # ------ 4. Plot Single Ray (p1) and Ensemble Ray Fan (p2) ------
     A = [dot(u[4:6], cross(u[7:9], u[10:12])) for u in sol.u]
@@ -115,18 +108,18 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
             line_z = 10 .* log10.(ratio), lw = 3, yflip = true,
             xlabel = "x (m)", ylabel = "depth (m)",
             colorbar_title = "dB re free space", title = "Single Ray", legend = false, dpi=600)
-    hline!(p1, [env_A.topo.max_depth], color = :black, lw = 2)
+    hline!(p1, [H], color = :black, lw = 2)
     savefig("ray.png")
+
     p2 = plot(xlabel = "x (m)", ylabel = "depth (m)",
             colorbar_title = "dB re free space", yflip = true,
             legend = false, title = "Ensemble Ray Fan ($n_rays rays)", dpi=600)
-    
-    for (idx, sol_i) in enumerate(ens_sol.u)
 
+    for (idx, sol_i) in enumerate(ens_sol.u)
         th, _ = angle_pairs[idx]
         A_i = [dot(u[4:6], cross(u[7:9], u[10:12])) for u in sol_i.u]
         A_free_i = @. c_src * sol_i.t^2 * cos(th)
-        
+
         # Ensure lengths match before plotting
         min_len = min(length(A_i) - 1, length(A_free_i) - 1)
 
@@ -135,10 +128,9 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
         plot!(p2, sol_i[1, 2:min_len+1], sol_i[3, 2:min_len+1];
             line_z = 10 .* log10.(ratio_i[1:min_len]), lw = 1.5)
     end
-    hline!(p2, [env_A.topo.max_depth], color = :black, lw = 2)
+    hline!(p2, [H], color = :black, lw = 2)
     savefig("rays.png")
     display(plot(p1, p2, layout = (2, 1), size = (800, 700)))
-
 
     println("3. tolerance sweep (t = $t_check s)")
     tols      = [1e-2, 1e-4, 1e-6, 1e-8]
@@ -184,6 +176,4 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
     plot!(p4, sol.t, max.(res_abs, eps());
         lw = 2, ls = :dash, label = "absolute: ||p| - n|")
     display(p4)
-
-    
 end
