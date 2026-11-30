@@ -45,13 +45,9 @@ struct N2LinearSoundSpeed <: AbstractSoundSpeed  # parabolas
     g::Float64
 end
 
-struct FlatBottom <: AbstractTopography
-    max_depth::Float64
-end
 
-struct GeneralBottom{F} <: AbstractTopography
-    depth_fn::F  # (x, y) -> bottom depth (positive downward)
-end
+
+
 
 struct Environment{S <: AbstractSoundSpeed, T <: AbstractTopography}
     ssp::S
