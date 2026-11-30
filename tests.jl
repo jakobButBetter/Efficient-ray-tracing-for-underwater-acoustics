@@ -19,19 +19,20 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
     ]
     offsets = [0.0, env_A.topo.max_depth]
     
-    cb = plane_reflection_callback_constructor(normals, offsets)
     g_waveguide(x) = min(x[3], env_A.topo.max_depth - x[3])
-    cb_func = flat_reflection_callback(g_waveguide)
+    cb_reflection = flat_reflection_callback(g_waveguide)
+    cb_caustic = caustic_callback()
+    cb_func = CallbackSet(cb_caustic, cb_reflection)
     u0      = launch(env_A, x0, theta, phi)
     # tspan   = (0.0, 2.4)
     # tspan   = (0.0, 6.4)
-    tspan   = (0.0, 0.4)
+    tspan   = (0.0, 0.7)
     dt_save = 1e-2
 
     prob_A = ODEProblem(ray_rhs, u0, tspan, env_A; callback = cb_func)
     sol    = solve(prob_A, Tsit5(); saveat = dt_save, reltol = 1e-10, abstol = 1e-12)
 
-    thetas = range(0.0, 0.05, length = 500)
+    thetas = range(0.0, 0.1, length = 500)
     phis   = [0.0]
 
     angle_pairs = vec(collect(Iterators.product(thetas, phis)))
