@@ -54,8 +54,7 @@ struct Environment{S <: AbstractSoundSpeed, T <: AbstractTopography}
     topo::T
 end
 
-# Unified level-set g(x): g(x) > 0 inside the water column, g(x) = 0 on boundary.
-# Assumes z = 0 at surface and z > 0 downward (negate if z < 0 is downward).
+
 @inline domain_g(topo::FlatBottom, x::SVector{3}) = min(x[3], topo.max_depth - x[3])
 @inline domain_g(topo::GeneralBottom, x::SVector{3}) = min(x[3], topo.depth_fn(x[1], x[2]) - x[3])
 
