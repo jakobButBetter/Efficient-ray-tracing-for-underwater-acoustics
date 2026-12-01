@@ -4,6 +4,7 @@ using Interpolations
 using DifferentialEquations
 using Plots
 using LinearAlgebra
+using Roots
 
 abstract type AbstractSoundSpeed end
 abstract type AbstractTopography end
@@ -210,4 +211,94 @@ function caustic_callback()
     return DiscreteCallback(condition, affect!; save_positions = (false, false))
 end
 
-@inline ray_phase(u::SVector{21}) = round(Int, u[19]) * pi - round(Int, u[20]) * (pi / 2)
+@inline ray_phase(u::SVector{21}) = u[19] - round(Int, u[20]) * (π / 2)#u[19] is already in radians, so we don't need to multiply by π
+
+
+function range_stop_callback(x0::SVector{3}, r1::Float64)
+    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
+    @inline function affect!(integrator) 
+        u = integrator.u
+        prev_sign  = u[21]
+
+        s_pre = sign(ray_tube_area(u))
+        if s_pre != 0.0
+            if prev_sign != 0.0 && s_pre != prev_sign
+                n_caustics += 1.0
+            end
+            new_prev_sign = -s_pre
+        else
+            new_prev_sign = -prev_sign
+        end
+        terminate!(integrator)
+    end
+    return ContinuousCallback(
+        condition, affect!, nothing;
+        interp_points  = 0,
+        save_positions = (false, true)
+    )
+end
+
+
+function range_stop_callback(x0::SVector{3}, r1::Float64)
+    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
+
+    @inline function affect!(integrator)
+        # Catch any caustic that happened on the final truncated step
+        u = integrator.u
+        s = sign(ray_tube_area(u))
+        if s != 0.0
+            prev_s = u[21]
+            n_c = (prev_s != 0.0 && s != prev_s) ? u[20] + 1.0 : u[20]
+            u = Base.setindex(u, n_c, 20)
+            integrator.u = Base.setindex(u, s, 21)
+        end
+        terminate!(integrator)
+    end
+
+    return ContinuousCallback(
+        condition, affect!, nothing;
+        interp_points  = 0,
+        save_positions = (false, true)
+    )
+end
+function trace_fan_ensemble(
+    prob_base,
+    x0::SVector{3},
+    r1::Float64,
+    thetas::AbstractVector{Float64},
+    phi::Float64,
+    cb;
+    r_tol::Float64 = 1e-3,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+    ensemble_alg = EnsembleProblem()
+)
+    angles = [(Float64(th), phi) for th in thetas]
+
+    pf = let x0 = x0, angles = angles
+        (prob, ctx) -> begin
+            th, ph = angles[ctx.sim_id]
+            remake(prob; u0 = launch(prob.p, x0, th, ph))
+        end
+    end
+
+    of = let x0 = x0, r1 = r1, r_tol = r_tol
+        (sol, ctx) -> begin
+            u_end = sol.u[end]
+            r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+            out = abs(r_end - r1) > r_tol ? (NaN, NaN, u_end) : (u_end[3], sol.t[end], u_end)
+            return (out, false)
+        end
+    end
+
+    ens_prob = EnsembleProblem(prob_base; prob_func = pf, output_func = of, safetycopy = false)
+    sim = solve(
+        ens_prob, Tsit5(), ensemble_alg;
+        trajectories = length(angles),
+        callback = cb,
+        save_everystep = false,
+        reltol = reltol,
+        abstol = abstol
+    )
+    return sim.u
+end
