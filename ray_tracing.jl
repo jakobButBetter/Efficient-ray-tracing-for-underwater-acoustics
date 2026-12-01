@@ -214,29 +214,7 @@ end
 @inline ray_phase(u::SVector{21}) = u[19] - round(Int, u[20]) * (π / 2)#u[19] is already in radians, so we don't need to multiply by π
 
 
-function range_stop_callback(x0::SVector{3}, r1::Float64)
-    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
-    @inline function affect!(integrator) 
-        u = integrator.u
-        prev_sign  = u[21]
 
-        s_pre = sign(ray_tube_area(u))
-        if s_pre != 0.0
-            if prev_sign != 0.0 && s_pre != prev_sign
-                n_caustics += 1.0
-            end
-            new_prev_sign = -s_pre
-        else
-            new_prev_sign = -prev_sign
-        end
-        terminate!(integrator)
-    end
-    return ContinuousCallback(
-        condition, affect!, nothing;
-        interp_points  = 0,
-        save_positions = (false, true)
-    )
-end
 
 
 function range_stop_callback(x0::SVector{3}, r1::Float64)
