@@ -55,8 +55,6 @@ struct Environment{S <: AbstractSoundSpeed, T <: AbstractTopography}
 end
 
 
-@inline domain_g(topo::FlatBottom, x::SVector{3}) = min(x[3], topo.max_depth - x[3])
-@inline domain_g(topo::GeneralBottom, x::SVector{3}) = min(x[3], topo.depth_fn(x[1], x[2]) - x[3])
 
 @inline sound_speed(m::LinearSoundSpeed, x::SVector{3}) = m.c0 + m.g * x[3]
 
