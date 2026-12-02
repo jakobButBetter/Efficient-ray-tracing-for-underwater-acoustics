@@ -1,3 +1,5 @@
+using Plots
+
 function free_point_source_u(r::AbstractVector, z::AbstractVector, z_s::Float64, omega::Float64, c_0::Float64)
     ni, nj = length(r), length(z)
     u = zeros(ComplexF64, nj, ni)
@@ -61,14 +63,3 @@ function plot_tl(
 
     return p
 end
-
-
-r, z = make_grid((200, 100), (10.0, 1.0))
-
-p1 = free_point_source_u(r, z, 50.0, 2π*100.0, 1500.0) |>
-    u -> plot_tl(r, z, -20 .* log10.(4π .* abs.(u)); z_s = 50.0)
-display(p1)
-
-p2 = sembounded_point_source_u(r, z, 50.0, 2π*100.0, 1500.0) |>
-    u -> plot_tl(r, z, -20 .* log10.(4π .* abs.(u)); z_s = 50.0)
-display(p2)
