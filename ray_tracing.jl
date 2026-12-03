@@ -231,6 +231,27 @@ function range_stop_callback(x0::SVector{3}, r1::Float64)
     )
 end
 
+function make_callbacks(;
+    reflections::Bool = true,
+    caustics::Bool = true,
+    range_stop::Union{Nothing, Tuple{SVector{3}, Float64}} = nothing,
+    save_positions = (false, false),
+)
+    cbs = Any[]
+    reflections && push!(cbs, flat_reflection_callback(save_positions = save_positions))
+    caustics    && push!(cbs, caustic_callback())
+    if range_stop !== nothing
+        push!(cbs, range_stop_callback(range_stop[1], range_stop[2]))
+    end
+    return isempty(cbs) ? nothing : CallbackSet(cbs...)
+end
+
+function build_ray_problem(env, x0, theta, phi, tspan; cb = :auto, kwargs...)
+    cb_used = cb === :auto ? make_callbacks(; kwargs...) : cb
+    return ODEProblem(ray_rhs, launch(env, x0, theta, phi), tspan, env;
+                      callback = cb_used)
+end
+
 function find_eigenrays(
     u_cached,
     thetas::AbstractVector{<:Real},

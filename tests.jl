@@ -236,6 +236,31 @@ function plot_dt_vs_x(prob; reltol = 1e-10, abstol = 1e-12,
     return p
 end
 
+function plot_err_vs_time(prob; reltol = 1e-10, abstol = 1e-12,
+                          logscale = true, savepath = nothing)
+
+    s = solve(prob, Tsit5(); reltol = reltol, abstol = abstol)
+
+    model = prob.p.ssp
+    x0    = SVector(prob.u0[1], prob.u0[2], prob.u0[3])
+    theta, phi = launch_angles(prob.u0, sound_speed(model, x0))
+
+    ts  = s.t[2:end]
+    err = [norm(SVector(s.u[k][1], s.u[k][2], s.u[k][3]) -
+                analytic_position(model, x0, theta, phi, s.t[k]))
+           for k in 2:length(s.t)]
+
+    p = plot(ts, max.(err, eps());
+             marker = :circle, ms = 3, lw = 1.5,
+             xlabel = "travel time t (s)", ylabel = "position error (m)",
+             yscale = logscale ? :log10 : :identity, legend = false,
+             title = "Position error vs. time ($(nameof(typeof(model))), reltol = $reltol)",
+             dpi = 600)
+
+    isnothing(savepath) || savefig(p, savepath)
+    return p
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     r, z = make_grid((200, 100), (10.0, 1.0))
     res = compare_free_and_semibounded(r, z, 50.0, 2pi * 100.0, 1500.0)
@@ -254,15 +279,14 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
 
     c_src = sound_speed(env_A.ssp, x0)
 
-    cb_reflection = flat_reflection_callback()
-    cb_caustic    = caustic_callback()
-    cb_func       = CallbackSet(cb_caustic, cb_reflection)
+    cb_func = make_callbacks()                       # reflections + caustics (default)
 
     u0      = launch(env_A, x0, theta, phi)
     tspan   = (0.0, 0.7)
     dt_save = 1e-2
 
-    prob_A = ODEProblem(ray_rhs, u0, tspan, env_A; callback = cb_func)
+    prob_A  = build_ray_problem(env_A, x0, theta, phi, tspan; cb = cb_func)
+
     sol    = solve(prob_A, Tsit5(); saveat = dt_save, reltol = 1e-10, abstol = 1e-12)
 
     thetas = range(0.0, 0.1, length = 500)
@@ -287,57 +311,18 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     )
 
     # ------  Single-Ray Solution Verifications ------
-    g  = model.g
-    R  = c_src / (g * cos(theta))
-    rc = R * sin(theta)
-    zc = x0[3] - R * cos(theta)
-
-    function exact_position(t, theta)
-        alpha = 2 * atan(tanh((g * t / 2) - atanh(tan(theta / 2))))
-        r_pos = rc + R * sin(alpha)
-        return SVector(r_pos * cos(phi), r_pos * sin(phi), zc + R * cos(alpha))
-    end
-
-    function circle_err(tol, t)
-        prob  = remake(prob_A; tspan = (0.0, t))
-        s     = solve(prob, Tsit5(); reltol = tol, abstol = tol * 1e-2, save_everystep = false)
-        x_num = SVector(s.u[end][1], s.u[end][2], s.u[end][3])
-        return norm(x_num - exact_position(t, theta))
-    end
-
     t_check = 0.35   # must be before the first bottom reflection
 
-    function exact_position_n2(tau, theta)
-    c0, g = model.c0, model.g
-    b   = 2g / c0^3
-    ph  = cos(theta) / c_src
-    pz0 = sin(theta) / c_src
-
-    r = 2 * ph * tau
-    z = x0[3] + 2 * pz0 * tau - b * tau^2
-    return SVector(r * cos(phi), r * sin(phi), z)
-    end
-
-    # Convert travel time t -> tau (to compare with a travel-time solver)
-    function tau_from_t(t, theta)
-        c0, g = model.c0, model.g
-        b   = 2g / c0^3
-        ph  = cos(theta) / c_src
-        pz0 = sin(theta) / c_src
-        Q   = 1.5 * b * t - 3 * ph^2 * pz0 - pz0^3
-        w   = -2 * ph * sinh(asinh(Q / (2 * ph^3)) / 3)
-        return (pz0 - w) / b
-    end
-
-    function circle_err_n2(tol, t)
+    function position_err(tol, t)
         prob  = remake(prob_A; tspan = (0.0, t))
         s     = solve(prob, Tsit5(); reltol = tol, abstol = tol * 1e-2, save_everystep = false)
         x_num = SVector(s.u[end][1], s.u[end][2], s.u[end][3])
-        return norm(x_num - exact_position_n2(tau_from_t(t, theta), theta))
+        return norm(x_num - analytic_position(model, x0, theta, phi, t))
     end
 
-    println("1.a position error at t = $t_check s (m) for c linear: ", circle_err(1e-10, t_check))
-    println("1.b position error at t = $t_check s (m) for 1/c^2 linear: ", circle_err_n2(1e-10, t_check))
+    println("1. position error at t = $t_check s (m) for $(nameof(typeof(model))): ",
+            position_err(1e-10, t_check))
+    
 
     eik = [norm(u[4:6]) * sound_speed(model, SVector(u[1], u[2], u[3])) - 1 for u in sol.u]
     println("2. max | |p|c - 1 |: ", maximum(abs, eik))
@@ -382,11 +367,7 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     tols      = [1e-2, 1e-4, 1e-6, 1e-8]
     circ_errs = Float64[]
     for tol in tols
-        if use_n2
-            err = circle_err_n2(tol, t_check)
-        else
-            err = circle_err(tol, t_check)
-        end
+        err = position_err(tol, t_check)
         push!(circ_errs, err)
         println("tol = $tol  position error (m) = ", err)
     end
@@ -421,4 +402,9 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     plot!(p4, sol.t, max.(res_abs, eps());
         lw = 2, ls = :dash, label = "absolute: ||p| - n|")
     display(p4)
+
+
+    prob_err = build_ray_problem(env_A, x0, theta, phi, tspan; reflections = false)
+    p5 = plot_err_vs_time(prob_err; savepath = "err_vs_time.png")
+    display(p5)
 end
