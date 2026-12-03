@@ -1,7 +1,7 @@
 include("ray_tracing.jl")
 include("analytical_solutions.jl")
 using Statistics
-
+using Plots
 function make_grid(
     dims::Tuple{Int, Int},
     spacing::Tuple{Real, Real};
@@ -207,7 +207,9 @@ function compare_free_and_semibounded(
 
     if show_plots
         display(p_free)
+        savefig(p_free, "point_source_free.pdf")
         display(p_semi)
+        savefig(p_semi, "point_source_Lloyd.pdf")
     end
 
     return (

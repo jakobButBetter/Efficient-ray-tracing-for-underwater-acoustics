@@ -348,7 +348,7 @@ function trace_fan_ensemble(
     r_tol::Float64 = 1e-3,
     reltol::Float64 = 1e-10,
     abstol::Float64 = 1e-12,
-    ensemble_alg = EnsembleThreads()
+    ensemble_alg = EnsembleSerial()
 )
     pf = let x0 = x0, thetas = thetas, phi = phi
         (prob, ctx) -> remake(prob; u0 = launch(prob.p, x0, Float64(thetas[ctx.sim_id]), phi))
