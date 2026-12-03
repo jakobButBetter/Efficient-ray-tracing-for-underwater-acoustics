@@ -216,6 +216,24 @@ function compare_free_and_semibounded(
     )
 end
 
+function plot_dt_vs_x(prob; reltol = 1e-10, abstol = 1e-12,
+                      logscale = true, savepath = nothing)
+    # No saveat: sol.t contains the steps the adaptive solver actually took
+    s = solve(prob, Tsit5(); reltol = reltol, abstol = abstol)
+
+    x  = s[1, 2:end]       # x at the end of each step
+    dt = diff(s.t)         # step sizes (length N-1)
+
+    p = plot(x, dt;
+             marker = :circle, ms = 3, lw = 1.5,
+             xlabel = "x (m)", ylabel = "time step dt (s)",
+             yscale = logscale ? :log10 : :identity,
+             legend = false, title = "Adaptive time step vs. x", dpi = 600)
+
+    isnothing(savepath) || savefig(p, savepath)
+    return p
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     r, z = make_grid((200, 100), (10.0, 1.0))
     res = compare_free_and_semibounded(r, z, 50.0, 2pi * 100.0, 1500.0)
@@ -287,25 +305,33 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
 
     t_check = 0.35   # must be before the first bottom reflection
 
-    function exact_position_n2(t, theta)
+    function exact_position_n2(tau, theta)
+    c0, g = model.c0, model.g
+    b   = 2g / c0^3
+    ph  = cos(theta) / c_src
+    pz0 = sin(theta) / c_src
+
+    r = 2 * ph * tau
+    z = x0[3] + 2 * pz0 * tau - b * tau^2
+    return SVector(r * cos(phi), r * sin(phi), z)
+    end
+
+    # Convert travel time t -> tau (to compare with a travel-time solver)
+    function tau_from_t(t, theta)
         c0, g = model.c0, model.g
         b   = 2g / c0^3
-        ph  = cos(theta) / c_src          # conserved horizontal slowness
+        ph  = cos(theta) / c_src
         pz0 = sin(theta) / c_src
-
-        Q = 1.5 * b * t - 3 * ph^2 * pz0 - pz0^3
-        w = -2 * ph * sinh(asinh(Q / (2 * ph^3)) / 3)   # p_z(t)
-
-        r = 2 * ph * (pz0 - w) / b
-        z = x0[3] + (pz0^2 - w^2) / b
-        return SVector(r * cos(phi), r * sin(phi), z)
+        Q   = 1.5 * b * t - 3 * ph^2 * pz0 - pz0^3
+        w   = -2 * ph * sinh(asinh(Q / (2 * ph^3)) / 3)
+        return (pz0 - w) / b
     end
 
     function circle_err_n2(tol, t)
         prob  = remake(prob_A; tspan = (0.0, t))
         s     = solve(prob, Tsit5(); reltol = tol, abstol = tol * 1e-2, save_everystep = false)
         x_num = SVector(s.u[end][1], s.u[end][2], s.u[end][3])
-        return norm(x_num - exact_position_n2(t, theta))
+        return norm(x_num - exact_position_n2(tau_from_t(t, theta), theta))
     end
 
     println("1.a position error at t = $t_check s (m) for c linear: ", circle_err(1e-10, t_check))
@@ -325,6 +351,9 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
             colorbar_title = "dB re free space", title = "Single Ray", legend = false, dpi=600)
     hline!(p1, [H], color = :black, lw = 2)
     savefig("ray.png")
+
+    p1b = plot_dt_vs_x(prob_A; savepath = "dt_vs_x.png")
+    display(p1b)
 
     p2 = plot(xlabel = "x (m)", ylabel = "depth (m)",
             colorbar_title = "dB re free space", yflip = true,
