@@ -4,6 +4,7 @@ using Interpolations
 using DifferentialEquations
 using Plots
 using LinearAlgebra
+using Roots
 
 abstract type AbstractSoundSpeed end
 abstract type AbstractTopography end
@@ -15,7 +16,7 @@ struct PressureRelease <: AbstractBC end
 @inline bc_phase_shift(::PressureRelease) = Float64(pi)
 
 struct Boundary{F, BC <: AbstractBC}
-    g::F    
+    g::F
     bc::BC
 end
 
@@ -35,6 +36,7 @@ Domain(bs::Boundary...) = Domain(bs)
     v2, p2 = _min_phase(Base.tail(bs), x)
     return v1 <= v2 ? (v1, p1) : (v2, p2)
 end
+
 struct LinearSoundSpeed <: AbstractSoundSpeed    # circular arcs
     c0::Float64
     g::Float64
@@ -45,16 +47,10 @@ struct N2LinearSoundSpeed <: AbstractSoundSpeed  # parabolas
     g::Float64
 end
 
-
-
-
-
 struct Environment{S <: AbstractSoundSpeed, T <: AbstractTopography}
     ssp::S
     topo::T
 end
-
-
 
 @inline sound_speed(m::LinearSoundSpeed, x::SVector{3}) = m.c0 + m.g * x[3]
 
@@ -115,7 +111,7 @@ function launch(env, x0, theta, phi)
     P_theta0 = dt_theta / c_src
     P_phi0   = dt_phi / c_src
 
-    # u[19] = n_surface, u[20] = n_caustics, u[21] = prev_sign (0.0 at point source)
+    # u[19] = boundary phase (rad), u[20] = n_caustics, u[21] = prev_sign (0.0 at point source)
     return vcat(x0, p0, q_theta0, q_phi0, P_theta0, P_phi0, SVector(0.0, 0.0, 0.0))
 end
 
@@ -146,7 +142,7 @@ end
     return reflect_vec(P, n) + (2.0 * (dot(n, dc) / c) * dt_dalpha) * n
 end
 
-function flat_reflection_callback(; save_positions = (true, true))
+function flat_reflection_callback(; save_positions = (false, false))
     @inline condition(u, t, integrator) = domain_g(integrator.p.topo, SVector(u[1], u[2], u[3]))
 
     @inline function affect!(integrator)
@@ -210,4 +206,220 @@ function caustic_callback()
     return DiscreteCallback(condition, affect!; save_positions = (false, false))
 end
 
-@inline ray_phase(u::SVector{21}) = round(Int, u[19]) * pi - round(Int, u[20]) * (pi / 2)
+@inline ray_phase(u::SVector{21}) = u[19] - round(Int, u[20]) * (π / 2)
+
+function range_stop_callback(x0::SVector{3}, r1::Float64)
+    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
+
+    @inline function affect!(integrator)
+        # Catch any caustic that happened on the final truncated step
+        u = integrator.u
+        s = sign(ray_tube_area(u))
+        if s != 0.0
+            prev_s = u[21]
+            n_c = (prev_s != 0.0 && s != prev_s) ? u[20] + 1.0 : u[20]
+            u = Base.setindex(u, n_c, 20)
+            integrator.u = Base.setindex(u, s, 21)
+        end
+        terminate!(integrator)
+    end
+
+    return ContinuousCallback(
+        condition, affect!, nothing;
+        interp_points  = 0,
+        save_positions = (false, true)
+    )
+end
+
+function find_eigenrays(
+    u_cached,
+    thetas::AbstractVector{<:Real},
+    z1::Float64,
+    r1::Float64,
+    x0::SVector{3},
+    phi::Float64,
+    prob_base,
+    cb;
+    r_tol::Float64 = 1e-3,
+    z_tol::Float64 = 1e-4,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+    theta_tol::Float64 = 1e-10,
+    max_iter::Int = 100
+)
+    @assert length(u_cached) == length(thetas) "u_cached and thetas must have the same length"
+
+    U = typeof(prob_base.u0)
+    eigenrays = Vector{Tuple{Float64, Float64, U}}()
+    isempty(thetas) && return eigenrays
+
+    function trace_ray(theta::Float64)
+        prob  = remake(prob_base; u0 = launch(prob_base.p, x0, theta, phi))
+        sol   = solve(prob, Tsit5(); callback = cb, save_everystep = false, reltol = reltol, abstol = abstol)
+        u_end = sol.u[end]
+        r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+        if abs(r_end - r1) > r_tol
+            return (NaN, NaN, u_end)
+        end
+        return (u_end[3], sol.t[end], u_end)
+    end
+
+    last_theta = Ref(NaN)
+    last_res   = Ref(u_cached[1])
+
+    n_intervals = length(thetas) - 1
+    for i in 1:n_intervals
+        res_left  = u_cached[i]
+        res_right = u_cached[i + 1]
+        z_left    = res_left[1]
+        z_right   = res_right[1]
+
+        diff_left_z1  = z_left  - z1
+        diff_right_z1 = z_right - z1
+
+        # Direct hit on the left grid point
+        if abs(diff_left_z1) <= z_tol
+            push!(eigenrays, (Float64(thetas[i]), res_left[2], res_left[3]))
+            continue
+        end
+
+        # Skip broken brackets (NaNs) or right-endpoint hits (handled on next iteration / final check)
+        if isnan(z_left) || isnan(z_right) || abs(diff_right_z1) <= z_tol
+            continue
+        end
+
+        # Opposite signs -> bracketed root candidate
+        if signbit(diff_left_z1) != signbit(diff_right_z1)
+            theta_left   = Float64(thetas[i])
+            theta_right  = Float64(thetas[i + 1])
+            last_theta[] = NaN
+
+            solving_func = let theta_left = theta_left, theta_right = theta_right,
+                               diff_left_z1 = diff_left_z1, diff_right_z1 = diff_right_z1,
+                               z1 = z1, last_theta = last_theta, last_res = last_res
+                theta -> begin
+                    theta == theta_left  && return diff_left_z1
+                    theta == theta_right && return diff_right_z1
+                    res = trace_ray(theta)
+                    last_theta[] = theta
+                    last_res[]   = res
+                    return res[1] - z1
+                end
+            end
+
+            zprob     = Roots.ZeroProblem(solving_func, (theta_left, theta_right))
+            theta_sol = solve(zprob, Roots.Brent(); atol = z_tol, xatol = theta_tol, maxiters = max_iter)
+
+            if !isnan(theta_sol)
+                res_sol = if theta_sol == last_theta[]
+                    last_res[]
+                elseif theta_sol == theta_left
+                    res_left
+                elseif theta_sol == theta_right
+                    res_right
+                else
+                    trace_ray(theta_sol)
+                end
+
+                z_sol = res_sol[1]
+                if abs(z_sol - z1) <= z_tol
+                    push!(eigenrays, (theta_sol, res_sol[2], res_sol[3]))
+                end
+            end
+        end
+    end
+
+    # Check the final grid point once
+    res_last = u_cached[end]
+    if abs(res_last[1] - z1) <= z_tol
+        push!(eigenrays, (Float64(thetas[end]), res_last[2], res_last[3]))
+    end
+
+    return eigenrays
+end
+
+function trace_fan_ensemble(
+    prob_base,
+    x0::SVector{3},
+    r1::Float64,
+    thetas::AbstractVector{<:Real},
+    phi::Float64,
+    cb;
+    r_tol::Float64 = 1e-3,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+    ensemble_alg = EnsembleThreads()
+)
+    pf = let x0 = x0, thetas = thetas, phi = phi
+        (prob, ctx) -> remake(prob; u0 = launch(prob.p, x0, Float64(thetas[ctx.sim_id]), phi))
+    end
+
+    of = let x0 = x0, r1 = r1, r_tol = r_tol
+        (sol, ctx) -> begin
+            u_end = sol.u[end]
+            r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+            out = abs(r_end - r1) > r_tol ? (NaN, NaN, u_end) : (u_end[3], sol.t[end], u_end)
+            return (out, false)
+        end
+    end
+
+    ens_prob = EnsembleProblem(prob_base; prob_func = pf, output_func = of, safetycopy = false)
+    sim = solve(
+        ens_prob, Tsit5(), ensemble_alg;
+        trajectories = length(thetas),
+        callback = cb,
+        save_everystep = false,
+        reltol = reltol,
+        abstol = abstol
+    )
+    return sim.u
+end
+
+@inline function ray_amplitude(
+    env::Environment,
+    x0::SVector{3},
+    theta0::Float64,
+    u_end::SVector{21};
+    S0::Float64 = 1.0
+)
+    c0   = sound_speed(env.ssp, x0)
+    area = abs(ray_tube_area(u_end))
+    area == 0.0 && return Inf
+    return S0 * sqrt(abs(cos(theta0)) / (c0 * area))
+end
+
+function coherent_pressure(
+    eigenrays,
+    env::Environment,
+    x0::SVector{3},
+    freq::Float64;
+    S0::Float64 = 1.0
+)
+    omega = 2.0 * Float64(pi) * freq
+    P = 0.0 + 0.0im
+    for (theta0, t, u_end) in eigenrays
+        A = ray_amplitude(env, x0, theta0, u_end; S0 = S0)
+        phase = omega * t + ray_phase(u_end)
+        P += A * cis(phase)
+    end
+    return P
+end
+
+function incoherent_pressure(
+    eigenrays,
+    env::Environment,
+    x0::SVector{3};
+    S0::Float64 = 1.0
+)
+    E = 0.0
+    for (theta0, _, u_end) in eigenrays
+        A = ray_amplitude(env, x0, theta0, u_end; S0 = S0)
+        E += A^2
+    end
+    return sqrt(E)
+end
+
+@inline function transmission_loss(P::Number; S0::Float64 = 1.0)
+    mag = abs(P) / S0
+    return mag > 0.0 ? -20.0 * log10(mag) : NaN
+end

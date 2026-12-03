@@ -1,6 +1,225 @@
 include("ray_tracing.jl")
+include("analytical_solutions.jl")
+using Statistics
 
-if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this is main
+function make_grid(
+    dims::Tuple{Int, Int},
+    spacing::Tuple{Real, Real};
+    r0::Real = spacing[1],
+    z0::Real = spacing[2],
+)
+    nr, nz = dims
+    dr, dz = Float64.(spacing)
+    r = range(Float64(r0); step = dr, length = nr)
+    z = range(Float64(z0); step = dz, length = nz)
+    return r, z
+end
+
+function eigenray_field_u(
+    r::AbstractVector{<:Real},
+    z::AbstractVector{<:Real},
+    z_s::Float64,
+    omega::Float64,
+    env::Environment;
+    n_theta::Int = 501,
+    r_tol::Float64 = 1e-3,
+    z_tol::Float64 = 1e-4,
+    theta_tol::Float64 = 1e-10,
+    max_iter::Int = 100,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+    S0::Float64 = 1.0 / (4.0 * Float64(pi)),
+)
+    nr, nz = length(r), length(z)
+    u = fill(complex(NaN, NaN), nz, nr)
+
+    x0   = SVector(0.0, 0.0, z_s)
+    phi  = 0.0
+    freq = omega / (2.0 * Float64(pi))
+    c0   = sound_speed(env.ssp, x0)
+
+    z_min, z_max = Float64(minimum(z)), Float64(maximum(z))
+
+    # Parallelize over range columns; keep inner fan serial to avoid nested threading
+    Threads.@threads for i in 1:nr
+        r1 = Float64(r[i])
+        r1 <= 0.0 && continue
+
+        lo_raw = min(atan(z_min - z_s, r1), -atan(abs(z_max) + abs(z_s), r1))
+        hi_raw = atan(z_max - z_s, r1)
+        pad    = min(0.05, 0.1 * abs(hi_raw - lo_raw) + 1e-3)
+
+        theta_lo = max(lo_raw - pad, -0.5 * Float64(pi) + 1e-3)
+        theta_hi = min(hi_raw + pad,  0.5 * Float64(pi) - 1e-3)
+        thetas   = range(theta_lo, theta_hi, length = n_theta)
+
+        max_path = hypot(r1, abs(z_max) + abs(z_s))
+        t_max    = 1.25 * max_path / c0 + 0.05
+
+        cb = CallbackSet(
+            flat_reflection_callback(save_positions = (false, false)),
+            caustic_callback(),
+            range_stop_callback(x0, r1),
+        )
+        prob_base = ODEProblem(ray_rhs, launch(env, x0, 0.0, phi), (0.0, t_max), env)
+
+        u_cached = trace_fan_ensemble(
+            prob_base, x0, r1, thetas, phi, cb;
+            r_tol = r_tol,
+            reltol = reltol,
+            abstol = abstol,
+            ensemble_alg = EnsembleSerial(),
+        )
+
+        for j in 1:nz
+            z1 = Float64(z[j])
+            eigs = find_eigenrays(
+                u_cached, thetas, z1, r1, x0, phi, prob_base, cb;
+                r_tol = r_tol,
+                z_tol = z_tol,
+                theta_tol = theta_tol,
+                max_iter = max_iter,
+                reltol = reltol,
+                abstol = abstol,
+            )
+            u[j, i] = coherent_pressure(eigs, env, x0, freq; S0 = S0)
+        end
+    end
+
+    return u
+end
+
+function compare_field(
+    name::AbstractString,
+    r::AbstractVector,
+    z::AbstractVector,
+    u_exact::AbstractMatrix{ComplexF64},
+    u_ray::AbstractMatrix{ComplexF64};
+    z_s::Union{Nothing, Real} = nothing,
+    clims::Tuple{Real, Real} = (30, 90),
+    err_clims::Tuple{Real, Real} = (0, 1.0),
+    savepath::Union{Nothing, AbstractString} = nothing,
+)
+    TL_exact = -20.0 .* log10.(4π .* abs.(u_exact))
+    TL_ray   = -20.0 .* log10.(4π .* abs.(u_ray))
+    TL_err   = abs.(TL_ray .- TL_exact)
+
+    valid_u = isfinite.(u_exact) .& isfinite.(u_ray)
+    if any(valid_u)
+        diff_u    = u_ray[valid_u] .- u_exact[valid_u]
+        max_u_err = maximum(abs, diff_u)
+        rel_l2    = norm(diff_u) / norm(u_exact[valid_u])
+    else
+        max_u_err, rel_l2 = NaN, NaN
+    end
+
+    valid_tl = isfinite.(TL_err)
+    if any(valid_tl)
+        med_tl_err = median(TL_err[valid_tl])
+        max_tl_err = maximum(TL_err[valid_tl])
+    else
+        med_tl_err, max_tl_err = NaN, NaN
+    end
+
+    println("=== $name ===")
+    println("  Complex pressure rel L2 error : ", rel_l2)
+    println("  Complex pressure max |Δu|     : ", max_u_err)
+    println("  TL median |ΔTL| [dB]          : ", med_tl_err)
+    println("  TL max    |ΔTL| [dB]          : ", max_tl_err)
+
+    p_ex = plot_tl(r, z, TL_exact; clims = clims, z_s = z_s)
+    title!(p_ex, "$name — Analytical")
+
+    p_ray = plot_tl(r, z, TL_ray; clims = clims, z_s = z_s)
+    title!(p_ray, "$name — Eigenray")
+
+    p_err = heatmap(
+        r, z, TL_err;
+        yflip = true,
+        clims = err_clims,
+        color = :inferno,
+        xlabel = "Range [m]",
+        ylabel = "Depth [m]",
+        colorbar_title = "|ΔTL| [dB]",
+        title = "$name — |TL_ray - TL_exact|",
+        framestyle = :box,
+        tickfontsize = 10,
+        guidefontsize = 11,
+        margin = 4Plots.mm,
+    )
+
+    p_all = plot(p_ex, p_ray, p_err; layout = (3, 1), size = (700, 950))
+    if !isnothing(savepath)
+        savefig(p_all, savepath)
+    end
+
+    stats = (
+        rel_l2 = rel_l2,
+        max_u_err = max_u_err,
+        med_tl_err = med_tl_err,
+        max_tl_err = max_tl_err,
+        u_exact = u_exact,
+        u_ray = u_ray,
+        TL_err = TL_err,
+    )
+    return p_all, stats
+end
+
+function compare_free_and_semibounded(
+    r::AbstractVector,
+    z::AbstractVector,
+    z_s::Float64,
+    omega::Float64,
+    c_0::Float64;
+    n_theta::Int = 501,
+    clims::Tuple{Real, Real} = (30, 90),
+    show_plots::Bool = true,
+)
+    ssp = LinearSoundSpeed(c_0, 0.0)
+
+    env_free = Environment(
+        ssp,
+        Domain(
+            Boundary(x -> x[3] + 1e5, PressureRelease()),
+            Boundary(x -> 1e5 - x[3], Rigid()),
+        ),
+    )
+    u_free_exact = free_point_source_u(r, z, z_s, omega, c_0)
+    u_free_ray   = eigenray_field_u(r, z, z_s, omega, env_free; n_theta = n_theta)
+    p_free, stats_free = compare_field(
+        "Free Point Source", r, z, u_free_exact, u_free_ray;
+        z_s = z_s, clims = clims,
+    )
+
+    env_semi = Environment(
+        ssp,
+        Domain(
+            Boundary(x -> x[3],       PressureRelease()),
+            Boundary(x -> 1e5 - x[3], Rigid()),
+        ),
+    )
+    u_semi_exact = sembounded_point_source_u(r, z, z_s, omega, c_0)
+    u_semi_ray   = eigenray_field_u(r, z, z_s, omega, env_semi; n_theta = n_theta)
+    p_semi, stats_semi = compare_field(
+        "Semibounded (Lloyd's Mirror)", r, z, u_semi_exact, u_semi_ray;
+        z_s = z_s, clims = clims,
+    )
+
+    if show_plots
+        display(p_free)
+        display(p_semi)
+    end
+
+    return (
+        free = (plot = p_free, stats = stats_free),
+        semibounded = (plot = p_semi, stats = stats_semi),
+    )
+end
+
+if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
+    r, z = make_grid((200, 100), (10.0, 1.0))
+    res = compare_free_and_semibounded(r, z, 50.0, 2pi * 100.0, 1500.0)
+
     H      = 200.0
     top    = Boundary(x -> x[3],     PressureRelease())
     bottom = Boundary(x -> H - x[3], Rigid())
@@ -10,7 +229,7 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
     theta, phi = 0.05, 0.0
 
     use_n2 = true
-    model  = use_n2 ? N2LinearSoundSpeed(1480.0, 1) : LinearSoundSpeed(1480.0, 1)
+    model  = use_n2 ? N2LinearSoundSpeed(1480.0, 1.0) : LinearSoundSpeed(1480.0, 1.0)
     env_A  = Environment(model, domain)
 
     c_src = sound_speed(env_A.ssp, x0)
@@ -20,8 +239,6 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
     cb_func       = CallbackSet(cb_caustic, cb_reflection)
 
     u0      = launch(env_A, x0, theta, phi)
-    # tspan   = (0.0, 2.4)
-    # tspan   = (0.0, 6.4)
     tspan   = (0.0, 0.7)
     dt_save = 1e-2
 
@@ -56,13 +273,11 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
     zc = x0[3] - R * cos(theta)
 
     function exact_position(t, theta)
-        alpha = 2 * atan( tanh((g * t / 2) - atanh(tan(theta / 2))) )
-
-        r = rc + R * sin(alpha)
-        return SVector(r * cos(phi), r * sin(phi), zc + R * cos(alpha))
+        alpha = 2 * atan(tanh((g * t / 2) - atanh(tan(theta / 2))))
+        r_pos = rc + R * sin(alpha)
+        return SVector(r_pos * cos(phi), r_pos * sin(phi), zc + R * cos(alpha))
     end
 
-    # Absolute position error (m) at time t for a solve with relative tolerance tol
     function circle_err(tol, t)
         prob  = remake(prob_A; tspan = (0.0, t))
         s     = solve(prob, Tsit5(); reltol = tol, abstol = tol * 1e-2, save_everystep = false)
@@ -154,7 +369,6 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive() #Only runs when this 
             xflip  = true,
             legend = :topright)
 
-    # reference line: error proportional to tol (slope 1)
     plot!(p3, tols, circ_errs[1] .* (tols ./ tols[1]);
         ls = :dash, color = :gray, label = "proportional to tol")
     display(p3)
