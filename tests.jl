@@ -1,5 +1,6 @@
 include("ray_tracing.jl")
 include("analytical_solutions.jl")
+using Statistics
 
 function make_grid(
     dims::Tuple{Int, Int},
