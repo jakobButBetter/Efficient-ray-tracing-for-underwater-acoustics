@@ -63,8 +63,27 @@ end
     return ForwardDiff.gradient(pos -> sound_speed(model, pos), x)
 end
 
+@inline grad_c(m::LinearSoundSpeed, x::SVector{3}) = SVector(0.0, 0.0, m.g)
+
+@inline function grad_c(m::N2LinearSoundSpeed, x::SVector{3})
+    c = sound_speed(m, x)
+    return SVector(0.0, 0.0, (m.g / m.c0^3) * c^3)
+end
+
 @inline function hess_c(model::AbstractSoundSpeed, x::SVector{3})
     return ForwardDiff.hessian(pos -> sound_speed(model, pos), x)
+end
+
+@inline hess_c(::LinearSoundSpeed, ::SVector{3}) = zero(SMatrix{3, 3, Float64})
+
+@inline function hess_c(m::N2LinearSoundSpeed, x::SVector{3})
+    c   = sound_speed(m, x)
+    h33 = 3.0 * (m.g / m.c0^3)^2 * c^5
+    return SMatrix{3, 3, Float64}(
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        0.0, 0.0, h33
+    )
 end
 
 @inline function ray_tube_area(u::SVector{21})
@@ -72,6 +91,19 @@ end
     q_theta = SVector(u[7],  u[8],  u[9])
     q_phi   = SVector(u[10], u[11], u[12])
     return dot(p, cross(q_theta, q_phi))
+end
+
+@inline function ray_rhs_kinematic(u::SVector{6}, env, t)
+    x = SVector(u[1], u[2], u[3])
+    p = SVector(u[4], u[5], u[6])
+
+    c  = sound_speed(env.ssp, x)
+    dc = grad_c(env.ssp, x)
+
+    dx = c^2 * p
+    dp = -dc * c * norm(p)^2
+
+    return vcat(dx, dp)
 end
 
 @inline function ray_rhs(u::SVector{21}, env, t)
@@ -96,6 +128,14 @@ end
     dP_phi   = -(Hc * q_phi)   / c + (dot(dc, q_phi)   / c^2) * dc
 
     return vcat(dx, dp, dq_theta, dq_phi, dP_theta, dP_phi, SVector(0.0, 0.0, 0.0))
+end
+
+@inline function launch_kinematic(env, x0, theta, phi)
+    c_src = sound_speed(env.ssp, x0)
+    t_hat = SVector(cos(theta) * cos(phi), cos(theta) * sin(phi), sin(theta))
+    p0    = t_hat / c_src
+
+    return vcat(x0, p0)
 end
 
 function launch(env, x0, theta, phi)
@@ -140,6 +180,23 @@ end
 )
     dt_dalpha = -dot(n, q) / dot(n, x_dot)
     return reflect_vec(P, n) + (2.0 * (dot(n, dc) / c) * dt_dalpha) * n
+end
+
+function kinematic_reflection_callback(; save_positions = (false, false))
+    @inline condition(u, t, integrator) = domain_g(integrator.p.topo, SVector(u[1], u[2], u[3]))
+
+    @inline function affect!(integrator)
+        u     = integrator.u
+        env   = integrator.p
+        x     = SVector(u[1], u[2], u[3])
+        p     = SVector(u[4], u[5], u[6])
+        n     = normalize(ForwardDiff.gradient(pos -> domain_g(env.topo, pos), x))
+        p_new = reflect_vec(p, n)
+
+        integrator.u = vcat(x, p_new)
+    end
+
+    return ContinuousCallback(condition, nothing, affect!; save_positions = save_positions)
 end
 
 function flat_reflection_callback(; save_positions = (false, false))
@@ -208,6 +265,17 @@ end
 
 @inline ray_phase(u::SVector{21}) = u[19] - round(Int, u[20]) * (π / 2)
 
+function kinematic_range_stop_callback(x0::SVector{3}, r1::Float64)
+    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
+    @inline affect!(integrator) = terminate!(integrator)
+
+    return ContinuousCallback(
+        condition, affect!, nothing;
+        interp_points  = 0,
+        save_positions = (false, true)
+    )
+end
+
 function range_stop_callback(x0::SVector{3}, r1::Float64)
     @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
 
@@ -229,6 +297,130 @@ function range_stop_callback(x0::SVector{3}, r1::Float64)
         interp_points  = 0,
         save_positions = (false, true)
     )
+end
+
+function trace_fan_kinematic(
+    prob_kin,
+    x0::SVector{3},
+    r1::Float64,
+    thetas::AbstractVector{<:Real},
+    phi::Float64,
+    cb_kin;
+    r_tol::Float64 = 1e-3,
+    reltol::Float64 = 1e-8,
+    abstol::Float64 = 1e-10
+)
+    out = Vector{Tuple{Float64, Float64}}(undef, length(thetas))
+    integ = init(
+        prob_kin, Tsit5();
+        callback = cb_kin,
+        save_everystep = false,
+        save_start = false,
+        reltol = reltol,
+        abstol = abstol
+    )
+    t0 = prob_kin.tspan[1]
+
+    for i in eachindex(thetas)
+        reinit!(integ, launch_kinematic(prob_kin.p, x0, Float64(thetas[i]), phi); t0 = t0, erase_sol = true)
+        solve!(integ)
+        u_end = integ.u
+        r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+        out[i] = abs(r_end - r1) > r_tol ? (NaN, NaN) : (u_end[3], integ.t)
+    end
+
+    return out, integ
+end
+
+function find_eigenrays_kinematic(
+    z_cached::Vector{Tuple{Float64, Float64}},
+    thetas::AbstractVector{<:Real},
+    z1::Float64,
+    r1::Float64,
+    x0::SVector{3},
+    phi::Float64,
+    integ_kin,
+    integ_dyn;
+    r_tol::Float64 = 1e-3,
+    z_tol::Float64 = 1e-4,
+    theta_tol::Float64 = 1e-10,
+    max_iter::Int = 100
+)
+    @assert length(z_cached) == length(thetas) "z_cached and thetas must have the same length"
+
+    U = typeof(integ_dyn.u)
+    eigenrays = Vector{Tuple{Float64, Float64, U}}()
+    isempty(thetas) && return eigenrays
+
+    env = integ_kin.p
+    t0  = integ_kin.sol.prob.tspan[1]
+
+    function trace_kin(theta::Float64)
+        reinit!(integ_kin, launch_kinematic(env, x0, theta, phi); t0 = t0, erase_sol = true)
+        solve!(integ_kin)
+        u_end = integ_kin.u
+        r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+        if abs(r_end - r1) > r_tol
+            return NaN
+        end
+        return u_end[3]
+    end
+
+    function trace_dyn(theta::Float64)
+        reinit!(integ_dyn, launch(env, x0, theta, phi); t0 = t0, erase_sol = true)
+        solve!(integ_dyn)
+        return (theta, integ_dyn.t, integ_dyn.u)
+    end
+
+    n_intervals = length(thetas) - 1
+    for i in 1:n_intervals
+        z_left  = z_cached[i][1]
+        z_right = z_cached[i + 1][1]
+
+        diff_left_z1  = z_left  - z1
+        diff_right_z1 = z_right - z1
+
+        # Direct hit on the left grid point
+        if abs(diff_left_z1) <= z_tol
+            push!(eigenrays, trace_dyn(Float64(thetas[i])))
+            continue
+        end
+
+        # Skip broken brackets (NaNs) or right-endpoint hits (handled on next iteration / final check)
+        if isnan(z_left) || isnan(z_right) || abs(diff_right_z1) <= z_tol
+            continue
+        end
+
+        # Opposite signs -> bracketed root candidate
+        if signbit(diff_left_z1) != signbit(diff_right_z1)
+            theta_left  = Float64(thetas[i])
+            theta_right = Float64(thetas[i + 1])
+
+            solving_func = let theta_left = theta_left, theta_right = theta_right,
+                               diff_left_z1 = diff_left_z1, diff_right_z1 = diff_right_z1,
+                               z1 = z1
+                theta -> begin
+                    theta == theta_left  && return diff_left_z1
+                    theta == theta_right && return diff_right_z1
+                    return trace_kin(theta) - z1
+                end
+            end
+
+            zprob     = Roots.ZeroProblem(solving_func, (theta_left, theta_right))
+            theta_sol = solve(zprob, Roots.Brent(); atol = z_tol, xatol = theta_tol, maxiters = max_iter)
+
+            if !isnan(theta_sol) && abs(trace_kin(theta_sol) - z1) <= z_tol
+                push!(eigenrays, trace_dyn(theta_sol))
+            end
+        end
+    end
+
+    # Check the final grid point once
+    if abs(z_cached[end][1] - z1) <= z_tol
+        push!(eigenrays, trace_dyn(Float64(thetas[end])))
+    end
+
+    return eigenrays
 end
 
 function find_eigenrays(
@@ -253,15 +445,24 @@ function find_eigenrays(
     eigenrays = Vector{Tuple{Float64, Float64, U}}()
     isempty(thetas) && return eigenrays
 
+    integ = init(
+        prob_base, Tsit5();
+        callback = cb,
+        save_everystep = false,
+        save_start = false,
+        reltol = reltol,
+        abstol = abstol
+    )
+
     function trace_ray(theta::Float64)
-        prob  = remake(prob_base; u0 = launch(prob_base.p, x0, theta, phi))
-        sol   = solve(prob, Tsit5(); callback = cb, save_everystep = false, reltol = reltol, abstol = abstol)
-        u_end = sol.u[end]
+        reinit!(integ, launch(prob_base.p, x0, theta, phi); t0 = prob_base.tspan[1], erase_sol = true)
+        solve!(integ)
+        u_end = integ.u
         r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
         if abs(r_end - r1) > r_tol
             return (NaN, NaN, u_end)
         end
-        return (u_end[3], sol.t[end], u_end)
+        return (u_end[3], integ.t, u_end)
     end
 
     last_theta = Ref(NaN)
@@ -350,6 +551,28 @@ function trace_fan_ensemble(
     abstol::Float64 = 1e-12,
     ensemble_alg = EnsembleSerial()
 )
+    if ensemble_alg isa EnsembleSerial
+        U   = typeof(prob_base.u0)
+        out = Vector{Tuple{Float64, Float64, U}}(undef, length(thetas))
+        integ = init(
+            prob_base, Tsit5();
+            callback = cb,
+            save_everystep = false,
+            save_start = false,
+            reltol = reltol,
+            abstol = abstol
+        )
+        t0 = prob_base.tspan[1]
+        for i in eachindex(thetas)
+            reinit!(integ, launch(prob_base.p, x0, Float64(thetas[i]), phi); t0 = t0, erase_sol = true)
+            solve!(integ)
+            u_end = integ.u
+            r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+            out[i] = abs(r_end - r1) > r_tol ? (NaN, NaN, u_end) : (u_end[3], integ.t, u_end)
+        end
+        return out
+    end
+
     pf = let x0 = x0, thetas = thetas, phi = phi
         (prob, ctx) -> remake(prob; u0 = launch(prob.p, x0, Float64(thetas[ctx.sim_id]), phi))
     end
