@@ -97,7 +97,7 @@ function compare_field(
     u_ray::AbstractMatrix{ComplexF64};
     z_s::Union{Nothing, Real} = nothing,
     clims::Tuple{Real, Real} = (30, 90),
-    err_clims::Tuple{Real, Real} = (0, 1.0),
+    err_clims::Union{Nothing, Tuple{Real, Real}} = nothing,
     savepath::Union{Nothing, AbstractString} = nothing,
 )
     TL_exact = -20.0 .* log10.(4π .* abs.(u_exact))
@@ -121,6 +121,24 @@ function compare_field(
         med_tl_err, max_tl_err = NaN, NaN
     end
 
+# Autoscale to the measured error so sub-dB differences are visible.
+    error_clims = isnothing(err_clims) ?
+        (0.0, isfinite(max_tl_err) && max_tl_err > 0 ? max_tl_err : eps(Float64)) :
+        err_clims
+
+    # Rescale to O(1) so colorbar ticks stay short and don't overlap the title
+    err_hi = error_clims[2]
+    exp10  = (isfinite(err_hi) && err_hi > 0) ? floor(Int, log10(err_hi)) : 0
+    if exp10 <= -2 || exp10 >= 3
+        scale       = 10.0^(-exp10)
+        tl_err_plot = TL_err .* scale
+        clims_plot  = (error_clims[1] * scale, error_clims[2] * scale)
+        cb_title    = "|ΔTL| [1e$exp10 dB]"
+    else
+        tl_err_plot = TL_err
+        clims_plot  = error_clims
+        cb_title    = "|ΔTL| [dB]"
+    end
     println("=== $name ===")
     println("  Complex pressure rel L2 error : ", rel_l2)
     println("  Complex pressure max |Δu|     : ", max_u_err)
@@ -133,19 +151,20 @@ function compare_field(
     p_ray = plot_tl(r, z, TL_ray; clims = clims, z_s = z_s)
     title!(p_ray, "$name — Eigenray")
 
-    p_err = heatmap(
-        r, z, TL_err;
+p_err = heatmap(
+        r, z, tl_err_plot;
         yflip = true,
-        clims = err_clims,
+        clims = clims_plot,
         color = :inferno,
         xlabel = "Range [m]",
         ylabel = "Depth [m]",
-        colorbar_title = "|ΔTL| [dB]",
+        colorbar_title = cb_title,
         title = "$name — |TL_ray - TL_exact|",
         framestyle = :box,
         tickfontsize = 10,
         guidefontsize = 11,
         margin = 4Plots.mm,
+        right_margin = 8Plots.mm,
     )
 
     p_all = plot(p_ex, p_ray, p_err; layout = (3, 1), size = (700, 950))
