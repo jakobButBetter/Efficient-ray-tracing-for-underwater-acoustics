@@ -153,15 +153,28 @@ end
 @inline sound_speed(m::LinearSoundSpeed{T}, x::SVector{3, T}) where {T} = m.c0 + m.g * x[3]
 
 @inline function sound_speed(m::N2LinearSoundSpeed{T}, x::SVector{3, T}) where {T}
-    n2 = one(T) / (m.c0 * m.c0) - T(2) * m.g * x[3] / (m.c0 * m.c0 * m.c0)
-    return one(T) / sqrt(n2)
+    # Written so the x-independent factors are loop-invariant (hoisted by LLVM),
+    # leaving one sqrt and one division per evaluation.
+    ic0  = inv(m.c0)
+    ic02 = ic0 * ic0
+    n2   = ic02 - (T(2) * m.g * ic02 * ic0) * x[3]
+    return inv(sqrt(n2))
 end
 
 @inline grad_c(m::LinearSoundSpeed{T}, ::SVector{3, T}) where {T} = SVector{3, T}(zero(T), zero(T), m.g)
 
 @inline function grad_c(m::N2LinearSoundSpeed{T}, x::SVector{3, T}) where {T}
-    c = sound_speed(m, x)
-    return SVector{3, T}(zero(T), zero(T), (m.g / (m.c0 * m.c0 * m.c0)) * c * c * c)
+    return last(c_and_grad(m, x))
+end
+
+# Sound speed and its gradient in one evaluation (avoids recomputing c inside grad_c).
+@inline c_and_grad(m::AbstractSoundSpeed, x::SVector{3, T}) where {T} = (sound_speed(m, x), grad_c(m, x))
+
+@inline function c_and_grad(m::N2LinearSoundSpeed{T}, x::SVector{3, T}) where {T}
+    c   = sound_speed(m, x)
+    ic0 = inv(m.c0)
+    k   = m.g * (ic0 * ic0 * ic0)
+    return c, SVector{3, T}(zero(T), zero(T), k * c * c * c)
 end
 
 @inline hess_c(::LinearSoundSpeed{T}, ::SVector{3, T}) where {T} = zero(SMatrix{3, 3, T})
@@ -172,6 +185,25 @@ end
     h33 = T(3) * k * k * (c * c * c * c * c)
     z   = zero(T)
     return SMatrix{3, 3, T}(z, z, z, z, z, z, z, z, h33)
+end
+
+# Hessian-vector products (H*a, H*b), given c = sound_speed(m, x). Specialised so the
+# (mostly zero) Hessians of the depth-only models never materialise a 3x3 mat-vec.
+@inline function hess_c_mul(m::AbstractSoundSpeed, x::SVector{3, T}, ::T, a::SVector{3, T}, b::SVector{3, T}) where {T}
+    H = hess_c(m, x)
+    return H * a, H * b
+end
+
+@inline hess_c_mul(::LinearSoundSpeed{T}, ::SVector{3, T}, ::T, ::SVector{3, T}, ::SVector{3, T}) where {T} =
+    (zero(SVector{3, T}), zero(SVector{3, T}))
+
+@inline function hess_c_mul(m::N2LinearSoundSpeed{T}, ::SVector{3, T}, c::T, a::SVector{3, T}, b::SVector{3, T}) where {T}
+    ic0 = inv(m.c0)
+    k   = m.g * (ic0 * ic0 * ic0)
+    c2  = c * c
+    h33 = T(3) * k * k * (c2 * c2 * c)
+    z   = zero(T)
+    return SVector{3, T}(z, z, h33 * a[3]), SVector{3, T}(z, z, h33 * b[3])
 end
 
 # -------------------------------------------------------------------------
@@ -327,8 +359,7 @@ end
 @inline function ray_rhs(u::SVector{6, T}, env::Environment) where {T}
     x  = SVector{3, T}(u[1], u[2], u[3])
     p  = SVector{3, T}(u[4], u[5], u[6])
-    c  = sound_speed(env.ssp, x)
-    dc = grad_c(env.ssp, x)
+    c, dc = c_and_grad(env.ssp, x)
     return vcat((c * c) * p, -dc * (c * dot(p, p)))
 end
 
@@ -340,19 +371,23 @@ end
     P_theta = SVector{3, T}(u[13], u[14], u[15])
     P_phi   = SVector{3, T}(u[16], u[17], u[18])
 
-    c  = sound_speed(env.ssp, x)
-    dc = grad_c(env.ssp, x)
-    Hc = hess_c(env.ssp, x)
-    c2 = c * c
+    c, dc = c_and_grad(env.ssp, x)
+    Hq_theta, Hq_phi = hess_c_mul(env.ssp, x, c, q_theta, q_phi)
+    c2  = c * c
+    ic  = inv(c)
+    ic2 = ic * ic
+
+    dc_qt = dot(dc, q_theta)
+    dc_qp = dot(dc, q_phi)
 
     dx = c2 * p
     dp = -dc * (c * dot(p, p))
 
-    dq_theta = (T(2) * c * dot(dc, q_theta)) * p + c2 * P_theta
-    dq_phi   = (T(2) * c * dot(dc, q_phi))   * p + c2 * P_phi
+    dq_theta = (T(2) * c * dc_qt) * p + c2 * P_theta
+    dq_phi   = (T(2) * c * dc_qp) * p + c2 * P_phi
 
-    dP_theta = -(Hc * q_theta) / c + (dot(dc, q_theta) / c2) * dc
-    dP_phi   = -(Hc * q_phi)   / c + (dot(dc, q_phi)   / c2) * dc
+    dP_theta = (dc_qt * ic2) * dc - ic * Hq_theta
+    dP_phi   = (dc_qp * ic2) * dc - ic * Hq_phi
 
     return vcat(dx, dp, dq_theta, dq_phi, dP_theta, dP_phi)
 end
@@ -378,35 +413,46 @@ end
 # -------------------------------------------------------------------------
 # Dormand-Prince 5(4) Adaptive Integrator & Event Handling
 # -------------------------------------------------------------------------
-@inline function _dp5_stages(u::SVector{N, T}, env::Environment, h::T) where {N, T}
-    k1 = ray_rhs(u, env)
+# k1 = ray_rhs(u) is passed in so it can be reused (FSAL: the k7 of an accepted step is
+# the k1 of the next one, and every bisection probe in `locate_crossing` shares it).
+@inline function _dp5_stages(u::SVector{N, T}, k1::SVector{N, T}, env::Environment, h::T) where {N, T}
     k2 = ray_rhs(u + h * (T(1/5) * k1), env)
     k3 = ray_rhs(u + h * (T(3/40) * k1 + T(9/40) * k2), env)
     k4 = ray_rhs(u + h * (T(44/45) * k1 - T(56/15) * k2 + T(32/9) * k3), env)
     k5 = ray_rhs(u + h * (T(19372/6561) * k1 - T(25360/2187) * k2 + T(64448/6561) * k3 - T(212/729) * k4), env)
     k6 = ray_rhs(u + h * (T(9017/3168) * k1 - T(355/33) * k2 + T(46732/5247) * k3 + T(49/176) * k4 - T(5103/18656) * k5), env)
     u_next = u + h * (T(35/384) * k1 + T(500/1113) * k3 + T(125/192) * k4 - T(2187/6784) * k5 + T(11/84) * k6)
-    return u_next, k1, k3, k4, k5, k6
+    return u_next, k3, k4, k5, k6
 end
 
-@inline dp5_eval(u::SVector{N, T}, env::Environment, h::T) where {N, T} =
-    _dp5_stages(u, env, h)[1]
+@inline dp5_eval(u::SVector{N, T}, k1::SVector{N, T}, env::Environment, h::T) where {N, T} =
+    _dp5_stages(u, k1, env, h)[1]
 
-@inline function dp5_step(u::SVector{N, T}, env::Environment, h::T) where {N, T}
-    u_next, k1, k3, k4, k5, k6 = _dp5_stages(u, env, h)
+@inline function dp5_step(u::SVector{N, T}, k1::SVector{N, T}, env::Environment, h::T) where {N, T}
+    u_next, k3, k4, k5, k6 = _dp5_stages(u, k1, env, h)
     k7 = ray_rhs(u_next, env)
     err_vec = h * (T(71/57600) * k1 - T(71/16695) * k3 + T(71/1920) * k4 - T(17253/339200) * k5 + T(22/525) * k6 - T(1/40) * k7)
-    return u_next, err_vec
+    return u_next, err_vec, k7
 end
 
 @inline function scaled_err(u::SVector{N, T}, u_next::SVector{N, T}, err_vec::SVector{N, T}, reltol::T, abstol::T) where {N, T}
-    e_max = zero(T)
+    # max_k |e_k| / sc_k tracked as a (num, den) pair via cross-multiplication, so only
+    # one (expensive on GPU, especially FP64) division is done per step instead of N.
+    num = zero(T)
+    den = one(T)
     @inbounds for k in 1:N
         sc = abstol + reltol * max(abs(u[k]), abs(u_next[k]))
-        e_max = max(e_max, abs(err_vec[k]) / sc)
+        ek = abs(err_vec[k])
+        if ek * den > num * sc
+            num, den = ek, sc
+        end
     end
-    return e_max
+    return num / den
 end
+
+# Step-size factor err^(-1/5). Only a heuristic, so it is evaluated in Float32 to avoid
+# a full-precision FP64 pow (log + exp) on every step.
+@inline _step_fac(err::T) where {T} = T(Float32(err)^(-0.2f0))
 
 @inline function range_dist(u::SVector{N, T}, x0::SVector{3, T}) where {N, T}
     dx = u[1] - x0[1]
@@ -415,7 +461,7 @@ end
 end
 
 @inline function locate_crossing(
-    u::SVector{N, T}, env::Environment, h::T,
+    u::SVector{N, T}, k1::SVector{N, T}, env::Environment, h::T,
     flo::T, fhi::T, eval_fn::EF, eps_f::T,
 ) where {N, T, EF}
     lo, hi = zero(T), h
@@ -427,7 +473,7 @@ end
     for _ in 1:25
         dt_sec = (fhi != flo) ? lo - flo * (hi - lo) / (fhi - flo) : T(0.5) * (lo + hi)
         dt_mid = (dt_sec > lo + T(0.05) * (hi - lo) && dt_sec < hi - T(0.05) * (hi - lo)) ? dt_sec : T(0.5) * (lo + hi)
-        u_mid  = dp5_eval(u, env, dt_mid)
+        u_mid  = dp5_eval(u, k1, env, dt_mid)
         fm     = eval_fn(u_mid)
         if abs(fm) <= eps_f || (hi - lo) <= tol
             break
@@ -501,10 +547,28 @@ end
     return u_new, DynAux{T}(aux.phase + dphase, n_c, new_sign)
 end
 
+@inline _wall_g(::FreeSpace, ::SVector{N, T}) where {N, T} = zero(T)
+@inline _wall_g(w::CombinedBoundary, u::SVector{N, T}) where {N, T} =
+    domain_g(w, SVector{3, T}(u[1], u[2], u[3]))
+
+@inline _t_max(r1::T, c_min::T, cos_tmax::T) where {T} = T(1.25) * (r1 / (c_min * cos_tmax)) + T(0.05)
+
+# Crossing callback used when only the final state is needed.
+struct NoRecord end
+@inline (::NoRecord)(k, t, u, aux) = nothing
+
+# Integrate a ray and report the first crossing of every range rs[k_lo] <= ... <= rs[k_hi]
+# (sorted ascending) through `rec(k, t, u, aux)`. Returns the state at the last crossing,
+# or the state where integration stopped if not all ranges were reached.
+#
+# A single integration can thus serve many receiver ranges (used by the fan kernel), and
+# the k7 stage of each accepted step is reused as the next k1 (FSAL), as are the range
+# and wall-function values at the start of the step.
 @inline function trace_ray(
     u::SVector{N, T}, aux, env::Environment, x0::SVector{3, T},
-    r1::T, t_max::T, reltol::T, abstol::T,
-) where {N, T}
+    rs, k_lo::Int32, k_hi::Int32, t_max::T, reltol::T, abstol::T,
+    rec::R = NoRecord(),
+) where {N, T, R}
     c0     = sound_speed(env.ssp, x0)
     dt_max = max_dt(env.topo, c0, t_max)
     h_min  = T(1e-9)
@@ -513,57 +577,77 @@ end
     eps_w  = T === Float32 ? T(1e-6) : T(1e-12)
     eps_r  = T === Float32 ? T(1e-5) : T(1e-10)
 
+    k  = k_lo
+    r1 = @inbounds T(rs[k])
+    k1 = ray_rhs(u, env)
+    r0 = range_dist(u, x0)
+    g0 = _wall_g(env.topo, u)
+
     for _ in 1:100000
         t >= t_max && break
         h = min(h, t_max - t, dt_max)
 
-        u_next, err_vec = dp5_step(u, env, h)
+        u_next, err_vec, k7 = dp5_step(u, k1, env, h)
         err = scaled_err(u, u_next, err_vec, reltol, abstol)
         if err > one(T) && h > h_min
-            h = max(h_min, h * max(T(0.2), T(0.9) * err^(-T(0.2))))
+            h = max(h_min, h * max(T(0.2), T(0.9) * _step_fac(err)))
             continue
         end
 
-        r0 = range_dist(u, x0)
         rn = range_dist(u_next, x0)
+        g1 = _wall_g(env.topo, u_next)
 
-        if has_boundary(env.topo)
-            g0 = domain_g(env.topo, SVector{3, T}(u[1], u[2], u[3]))
-            g1 = domain_g(env.topo, SVector{3, T}(u_next[1], u_next[2], u_next[3]))
-            if g0 >= zero(T) && g1 < zero(T)
-                dt_w, u_w = locate_crossing(
-                    u, env, h, g0, g1,
-                    v -> domain_g(env.topo, SVector{3, T}(v[1], v[2], v[3])),
-                    eps_w,
-                )
-                r_w = range_dist(u_w, x0)
-                if r_w >= r1
-                    dt_r, u_r = locate_crossing(
-                        u, env, dt_w, r0 - r1, r_w - r1,
+        if has_boundary(env.topo) && g0 >= zero(T) && g1 < zero(T)
+            dt_w, u_w = locate_crossing(
+                u, k1, env, h, g0, g1,
+                v -> _wall_g(env.topo, v),
+                eps_w,
+            )
+            r_w = range_dist(u_w, x0)
+            while r_w >= r1
+                dt_r, u_r = let r1 = r1
+                    locate_crossing(
+                        u, k1, env, dt_w, r0 - r1, r_w - r1,
                         v -> range_dist(v, x0) - r1,
                         eps_r,
                     )
-                    return t + dt_r, u_r, update_caustics(u_r, aux)
                 end
-                t += dt_w
-                u, aux = reflect_state(u_w, aux, env)
-                continue
+                aux_r = update_caustics(u_r, aux)
+                rec(k, t + dt_r, u_r, aux_r)
+                k == k_hi && return t + dt_r, u_r, aux_r
+                k += Int32(1)
+                r1 = @inbounds T(rs[k])
             end
+            t += dt_w
+            u, aux = reflect_state(u_w, aux, env)
+            k1 = ray_rhs(u, env)
+            r0 = range_dist(u, x0)
+            g0 = _wall_g(env.topo, u)
+            continue
         end
 
-        if rn >= r1
-            dt_r, u_r = locate_crossing(
-                u, env, h, r0 - r1, rn - r1,
-                v -> range_dist(v, x0) - r1,
-                eps_r,
-            )
-            return t + dt_r, u_r, update_caustics(u_r, aux)
+        while rn >= r1
+            dt_r, u_r = let r1 = r1
+                locate_crossing(
+                    u, k1, env, h, r0 - r1, rn - r1,
+                    v -> range_dist(v, x0) - r1,
+                    eps_r,
+                )
+            end
+            aux_r = update_caustics(u_r, aux)
+            rec(k, t + dt_r, u_r, aux_r)
+            k == k_hi && return t + dt_r, u_r, aux_r
+            k += Int32(1)
+            r1 = @inbounds T(rs[k])
         end
 
-        t += h
+        t  += h
         u   = u_next
+        k1  = k7
+        r0  = rn
+        g0  = g1
         aux = update_caustics(u, aux)
-        fac = err == zero(T) ? T(2.0) : clamp(T(0.9) * err^(-T(0.2)), T(0.2), T(2.5))
+        fac = err == zero(T) ? T(2.0) : clamp(T(0.9) * _step_fac(err), T(0.2), T(2.5))
         h   = clamp(h * fac, h_min, dt_max)
     end
 
@@ -575,7 +659,7 @@ end
     r1::T, t_max::T, r_tol::T, reltol::T, abstol::T,
 ) where {T}
     u0 = launch_kinematic(env, x0, theta, phi)
-    _, u, _ = trace_ray(u0, nothing, env, x0, r1, t_max, reltol, abstol)
+    _, u, _ = trace_ray(u0, nothing, env, x0, (r1,), Int32(1), Int32(1), t_max, reltol, abstol)
     return abs(range_dist(u, x0) - r1) > r_tol ? T(NaN) : u[3]
 end
 
@@ -584,7 +668,31 @@ end
     r1::T, t_max::T, reltol::T, abstol::T,
 ) where {T}
     u0 = launch_dynamic(env, x0, theta, phi)
-    return trace_ray(u0, DynAux{T}(zero(T), Int32(0), Int8(0)), env, x0, r1, t_max, reltol, abstol)
+    return trace_ray(
+        u0, DynAux{T}(zero(T), Int32(0), Int8(0)), env, x0,
+        (r1,), Int32(1), Int32(1), t_max, reltol, abstol,
+    )
+end
+
+# Writes the depth of the fan ray at each receiver range it crosses (NaN if invalid).
+struct FanRecorder{M, V, P, T}
+    z::M
+    rs::V
+    perm::P
+    it::Int32
+    x0::SVector{3, T}
+    r_tol::T
+    c_min::T
+    cos_tmax::T
+end
+
+@inline function (f::FanRecorder{M, V, P, T})(k, t::T, u, aux) where {M, V, P, T}
+    @inbounds begin
+        r1 = f.rs[k]
+        ok = abs(range_dist(u, f.x0) - r1) <= f.r_tol && t <= _t_max(r1, f.c_min, f.cos_tmax)
+        f.z[f.it, f.perm[k]] = ok ? u[3] : T(NaN)
+    end
+    return nothing
 end
 
 @inline function brent_kinematic(
@@ -649,24 +757,28 @@ end
 # -------------------------------------------------------------------------
 # CUDA Kernels
 # -------------------------------------------------------------------------
+# One thread per (launch angle, chunk of sorted ranges): a single integration records the
+# ray depth at every range in its chunk, instead of re-tracing from the source per range.
+# z_cached must be pre-filled with NaN (unreached ranges / r <= 0 stay NaN).
 function fan_kernel!(
     z_cached::CuDeviceMatrix{T},
-    r_vec::CuDeviceVector{T},
-    theta0::T, dtheta::T, n_theta::Int32, nr::Int32,
+    r_sorted::CuDeviceVector{T},
+    perm::CuDeviceVector{Int32},
+    chunk_len::Int32, n_pos::Int32,
+    theta0::T, dtheta::T, n_theta::Int32,
     env::Environment{S, B}, x0::SVector{3, T}, phi::T,
     c_min::T, cos_tmax::T, r_tol::T, reltol::T, abstol::T,
 ) where {S, B, T}
-    it = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    ir = (blockIdx().y - Int32(1)) * blockDim().y + threadIdx().y
-    if it <= n_theta && ir <= nr
-        r1 = @inbounds r_vec[ir]
-        if r1 <= zero(T)
-            @inbounds z_cached[it, ir] = T(NaN)
-            return nothing
-        end
+    it   = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    ic   = blockIdx().y
+    k_lo = (ic - Int32(1)) * chunk_len + Int32(1)
+    if it <= n_theta && k_lo <= n_pos
+        k_hi  = min(k_lo + chunk_len - Int32(1), n_pos)
         theta = theta0 + T(it - Int32(1)) * dtheta
-        t_max = T(1.25) * (r1 / (c_min * cos_tmax)) + T(0.05)
-        @inbounds z_cached[it, ir] = trace_kinematic(env, x0, theta, phi, r1, t_max, r_tol, reltol, abstol)
+        t_max = _t_max(@inbounds(r_sorted[k_hi]), c_min, cos_tmax)
+        u0    = launch_kinematic(env, x0, theta, phi)
+        rec   = FanRecorder(z_cached, r_sorted, perm, it, x0, r_tol, c_min, cos_tmax)
+        trace_ray(u0, nothing, env, x0, r_sorted, k_lo, k_hi, t_max, reltol, abstol, rec)
     end
     return nothing
 end
@@ -724,15 +836,16 @@ function bracket_kernel!(
     return nothing
 end
 
-function eigenray_pressure_kernel!(
-    P_re::CuDeviceMatrix{T}, P_im::CuDeviceMatrix{T},
-    E_inc::CuDeviceMatrix{T}, counts::CuDeviceMatrix{Int32},
+# Split in two kernels: the Brent search only needs the 6-component kinematic state, so it
+# runs with far fewer registers (higher occupancy) than the 18-component dynamic trace.
+function brent_kernel!(
+    theta_sol::CuDeviceVector{T},
     brackets::CuDeviceVector{Bracket{T}}, n_brackets::Int32,
     r_vec::CuDeviceVector{T}, z_vec::CuDeviceVector{T},
     env::Environment{S, B}, x0::SVector{3, T}, phi::T,
-    omega::T, S0::T, c_src::T, c_min::T, cos_tmax::T,
+    c_min::T, cos_tmax::T,
     r_tol::T, z_tol::T, theta_tol::T,
-    reltol_kin::T, abstol_kin::T, reltol_dyn::T, abstol_dyn::T,
+    reltol_kin::T, abstol_kin::T,
     max_iter::Int32,
 ) where {S, B, T}
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
@@ -740,19 +853,40 @@ function eigenray_pressure_kernel!(
         b     = @inbounds brackets[idx]
         r1    = @inbounds r_vec[b.ir]
         z1    = @inbounds z_vec[b.iz]
-        t_max = T(1.25) * (r1 / (c_min * cos_tmax)) + T(0.05)
+        t_max = _t_max(r1, c_min, cos_tmax)
 
-        theta_sol, f_err = brent_kinematic(
+        th, f_err = brent_kinematic(
             env, x0, phi, r1, z1, t_max,
             b.tl, b.tr, b.dl, b.dr,
             r_tol, z_tol, theta_tol, reltol_kin, abstol_kin, Int(max_iter),
         )
+        @inbounds theta_sol[idx] = (!isnan(th) && abs(f_err) <= z_tol) ? th : T(NaN)
+    end
+    return nothing
+end
 
-        if !isnan(theta_sol) && abs(f_err) <= z_tol
-            t_end, u_end, aux = trace_dynamic(env, x0, theta_sol, phi, r1, t_max, reltol_dyn, abstol_dyn)
+function eigenray_pressure_kernel!(
+    P_re::CuDeviceMatrix{T}, P_im::CuDeviceMatrix{T},
+    E_inc::CuDeviceMatrix{T}, counts::CuDeviceMatrix{Int32},
+    theta_sol::CuDeviceVector{T},
+    brackets::CuDeviceVector{Bracket{T}}, n_brackets::Int32,
+    r_vec::CuDeviceVector{T},
+    env::Environment{S, B}, x0::SVector{3, T}, phi::T,
+    omega::T, S0::T, c_src::T, c_min::T, cos_tmax::T,
+    reltol_dyn::T, abstol_dyn::T,
+) where {S, B, T}
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if idx <= n_brackets
+        th = @inbounds theta_sol[idx]
+        if !isnan(th)
+            b     = @inbounds brackets[idx]
+            r1    = @inbounds r_vec[b.ir]
+            t_max = _t_max(r1, c_min, cos_tmax)
+
+            t_end, u_end, aux = trace_dynamic(env, x0, th, phi, r1, t_max, reltol_dyn, abstol_dyn)
             area = abs(ray_tube_area(u_end))
             if area > T(1e-12) && isfinite(area)
-                A     = S0 * sqrt(abs(cos(theta_sol)) / (c_src * area))
+                A     = S0 * sqrt(abs(cos(th)) / (c_src * area))
                 phase = omega * t_end + aux.phase - T(aux.n_caustics) * T(pi / 2)
                 s_ph, c_ph = sincos(phase)
 
@@ -765,6 +899,13 @@ function eigenray_pressure_kernel!(
         end
     end
     return nothing
+end
+
+# Block size from the occupancy API, shrunk for small grids so work spreads over all SMs.
+function _threads_for(kernel, n::Integer)
+    cfg = launch_configuration(kernel.fun)
+    nsm = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    return clamp(32 * cld(cld(n, nsm), 32), 32, max(32, cfg.threads))
 end
 
 # -------------------------------------------------------------------------
@@ -790,12 +931,14 @@ function eigenray_tl_gpu(
     abstol_dyn::Real = T === Float32 ? 1e-7 : 1e-12,
     S0::Real = 1.0 / (4.0 * Float64(pi)),
     max_eigs_per_pt::Int = 20,
+    fan_chunks::Int = 0,
 )
     nr, nz = length(r), length(z)
 
-    r_d      = CuArray(T.(r))
+    r_T      = T.(r)
+    r_d      = CuArray(r_T)
     z_d      = CuArray(T.(z))
-    z_cached = CuMatrix{T}(undef, n_theta, nr)
+    z_cached = CUDA.fill(T(NaN), n_theta, nr)
     P_re_d   = CUDA.zeros(T, nz, nr)
     P_im_d   = CUDA.zeros(T, nz, nr)
     E_inc_d  = CUDA.zeros(T, nz, nr)
@@ -818,12 +961,32 @@ function eigenray_tl_gpu(
     cos_tmax   = cos(th_max)
     direct_tol = min(T(z_tol), T === Float32 ? T(1e-5) : T(1e-10))
 
-    tb1 = (128, 1)
-    gb1 = (cld(n_theta, tb1[1]), nr)
-    @cuda threads=tb1 blocks=gb1 fan_kernel!(
-        z_cached, r_d, theta0, dtheta, Int32(n_theta), Int32(nr),
-        env, x0, phi_T, c_min, cos_tmax, T(r_tol), T(reltol_kin), T(abstol_kin),
-    )
+    # Fan: positive ranges sorted ascending, split into `n_chunks` contiguous chunks; each
+    # (theta, chunk) thread integrates one ray through all ranges of its chunk.
+    pos_idx = findall(>(zero(T)), r_T)
+    perm    = pos_idx[sortperm(r_T[pos_idx])]
+    n_pos   = length(perm)
+    if n_pos > 0
+        r_sorted_d = CuArray(r_T[perm])
+        perm_d     = CuArray(Int32.(perm))
+        if fan_chunks <= 0
+            nsm      = attribute(device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            n_chunks = clamp(cld(64 * nsm, n_theta), 1, n_pos)
+        else
+            n_chunks = clamp(fan_chunks, 1, n_pos)
+        end
+        chunk_len = cld(n_pos, n_chunks)
+        n_chunks  = cld(n_pos, chunk_len)
+
+        fan_args = (
+            z_cached, r_sorted_d, perm_d, Int32(chunk_len), Int32(n_pos),
+            theta0, dtheta, Int32(n_theta),
+            env, x0, phi_T, c_min, cos_tmax, T(r_tol), T(reltol_kin), T(abstol_kin),
+        )
+        fk  = @cuda launch=false fan_kernel!(fan_args...)
+        tb1 = min(_threads_for(fk, n_theta * n_chunks), 32 * cld(n_theta, 32))
+        fk(fan_args...; threads = tb1, blocks = (cld(n_theta, tb1), n_chunks))
+    end
 
     max_brackets = Int32(nr * nz * max_eigs_per_pt)
     brackets_d   = CuVector{Bracket{T}}(undef, max_brackets)
@@ -848,15 +1011,26 @@ function eigenray_tl_gpu(
     end
 
     if n_found > 0
-        tb3 = 128
-        gb3 = cld(n_found, tb3)
-        @cuda threads=tb3 blocks=gb3 eigenray_pressure_kernel!(
-            P_re_d, P_im_d, E_inc_d, counts_d, brackets_d, Int32(n_found),
-            r_d, z_d, env, x0, phi_T, T(omega), T(S0), c_src, c_min, cos_tmax,
-            T(r_tol), T(z_tol), T(theta_tol),
-            T(reltol_kin), T(abstol_kin), T(reltol_dyn), T(abstol_dyn),
+        theta_sol_d = CuVector{T}(undef, n_found)
+
+        brent_args = (
+            theta_sol_d, brackets_d, Int32(n_found),
+            r_d, z_d, env, x0, phi_T, c_min, cos_tmax,
+            T(r_tol), T(z_tol), T(theta_tol), T(reltol_kin), T(abstol_kin),
             Int32(max_iter),
         )
+        bk  = @cuda launch=false brent_kernel!(brent_args...)
+        tb3 = _threads_for(bk, n_found)
+        bk(brent_args...; threads = tb3, blocks = cld(n_found, tb3))
+
+        dyn_args = (
+            P_re_d, P_im_d, E_inc_d, counts_d, theta_sol_d, brackets_d, Int32(n_found),
+            r_d, env, x0, phi_T, T(omega), T(S0), c_src, c_min, cos_tmax,
+            T(reltol_dyn), T(abstol_dyn),
+        )
+        dk  = @cuda launch=false eigenray_pressure_kernel!(dyn_args...)
+        tb4 = _threads_for(dk, n_found)
+        dk(dyn_args...; threads = tb4, blocks = cld(n_found, tb4))
     end
 
     P_coh  = Complex{T}.(Array(P_re_d), Array(P_im_d))
