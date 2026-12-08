@@ -1,6 +1,6 @@
 include("ray_tracing_gpu.jl")
+using .RayTracingGPU
 include("analytical_solutions.jl")
-
 using CUDA
 using Plots
 using Printf
@@ -218,8 +218,7 @@ function main()
 
     ssp      = RTG.LinearSoundSpeed{Float64}(c_0, 0.0)
     env_free = RTG.Environment(ssp, RTG.FreeSpace())
-    env_semi = RTG.Environment(ssp, RTG.SemiBounded{Float64}(RTG.PRESSURE_RELEASE; L_scale = 50.0))
-
+    env_semi = RTG.Environment(ssp, RTG.SemiBounded(RTG.PRESSURE_RELEASE; T = Float64, L_scale = 50.0))
     theta_max = min(atan(maximum(z) + z_s, first(r)) + deg2rad(2.0), deg2rad(88.5))
     n_theta   = 3001
 

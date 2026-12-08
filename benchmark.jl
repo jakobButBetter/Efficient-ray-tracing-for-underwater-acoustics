@@ -88,9 +88,25 @@ function make_waveguide_env(H::Float64 = 100.0)
     )
 end
 
+function make_lloyds_mirror_env()
+    ssp = LinearSoundSpeed(1500.0, 0.0)
+    return Environment(
+        ssp,
+        Domain(
+            Boundary(x -> x[3], PressureRelease()),
+        ),
+    )
+end
+
 function make_domain_grid(nr::Int, nz::Int; r_max::Float64 = 2000.0, H::Float64 = 100.0)
     r = range(r_max / nr, r_max; length = nr)
     z = range(H / (nz + 1), H - H / (nz + 1); length = nz)
+    return r, z
+end
+
+function make_lloyds_grid(nr::Int, nz::Int; r_max::Float64 = 2000.0, z_max::Float64 = 200.0)
+    r = range(r_max / nr, r_max; length = nr)
+    z = range(z_max / (nz + 1), z_max; length = nz)
     return r, z
 end
 
@@ -114,17 +130,43 @@ function time_eigenrays(nr::Int, nz::Int; n_theta::Int = 801, reps::Int = 3)
     return minimum(times), median(times), total_eigs
 end
 
+function time_lloyds_eigenrays(nr::Int, nz::Int; n_theta::Int = 401, reps::Int = 3)
+    env = make_lloyds_mirror_env()
+    z_s = 25.0
+
+    r_w, z_w = make_lloyds_grid(4, 4)
+    waveguide_eigenray_only(r_w, z_w, z_s, env; theta_max = deg2rad(70.0), n_theta = 51)
+
+    r, z = make_lloyds_grid(nr, nz)
+    times = Vector{Float64}(undef, reps)
+    total_eigs = 0
+    for k in 1:reps
+        GC.gc()
+        t0 = time_ns()
+        counts = waveguide_eigenray_only(r, z, z_s, env; theta_max = deg2rad(70.0), n_theta = n_theta)
+        times[k] = (time_ns() - t0) * 1e-9
+        total_eigs = sum(counts)
+    end
+    return minimum(times), median(times), total_eigs
+end
+
 # -------------------------------------------------------------------------
 # Worker mode (exits before loading CUDA)
 # -------------------------------------------------------------------------
 if "--worker" in ARGS
-    nr      = parse(Int, ARGS[2])
-    nz      = parse(Int, ARGS[3])
-    n_theta = parse(Int, ARGS[4])
-    reps    = parse(Int, ARGS[5])
-    outfile = ARGS[6]
+    problem = ARGS[2]
+    nr      = parse(Int, ARGS[3])
+    nz      = parse(Int, ARGS[4])
+    n_theta = parse(Int, ARGS[5])
+    reps    = parse(Int, ARGS[6])
+    outfile = ARGS[7]
 
-    t_min, t_med, total_eigs = time_eigenrays(nr, nz; n_theta = n_theta, reps = reps)
+    t_min, t_med, total_eigs = if problem == "lloyd"
+        time_lloyds_eigenrays(nr, nz; n_theta = n_theta, reps = reps)
+    else
+        time_eigenrays(nr, nz; n_theta = n_theta, reps = reps)
+    end
+
     open(outfile, "w") do io
         println(io, "$(Threads.nthreads()) $t_min $t_med $total_eigs")
     end
@@ -147,13 +189,15 @@ end
 # Compute functions
 # -------------------------------------------------------------------------
 function compute_strong_scaling(;
+    problem::String = "waveguide",
     thread_counts = [1, 2, 4, 8, 12, 16],
-    nr::Int = 100,
-    nz::Int = 50,
-    n_theta::Int = 801,
+    nr::Int = problem == "lloyd" ? 600 : 100,
+    nz::Int = problem == "lloyd" ? 300 : 50,
+    n_theta::Int = problem == "lloyd" ? 401 : 801,
     reps::Int = 3,
 )
-    println("=== 1. CPU Strong Scaling (nr=$nr, nz=$nz, n_theta=$n_theta) ===")
+    label = problem == "lloyd" ? "Lloyd's Mirror" : "Waveguide"
+    println("=== $label CPU Strong Scaling (nr=$nr, nz=$nz, n_theta=$n_theta) ===")
     julia_exe = Base.julia_cmd()
     script    = @__FILE__
 
@@ -161,7 +205,7 @@ function compute_strong_scaling(;
     t_meds = Float64[]
     for nt in thread_counts
         outfile = tempname()
-        cmd = `$julia_exe -t $nt $script --worker $nr $nz $n_theta $reps $outfile`
+        cmd = `$julia_exe -t $nt $script --worker $problem $nr $nz $n_theta $reps $outfile`
         run(cmd)
 
         parts = split(strip(read(outfile, String)))
@@ -176,7 +220,7 @@ function compute_strong_scaling(;
 
     speedup    = t_meds[1] ./ t_meds
     efficiency = speedup ./ thread_counts
-    return (; thread_counts, nr, nz, n_theta, t_mins, t_meds, speedup, efficiency)
+    return (; problem, thread_counts, nr, nz, n_theta, t_mins, t_meds, speedup, efficiency)
 end
 
 function compute_grid_scaling(;
@@ -284,36 +328,87 @@ function compute_gpu_scaling(;
     return (; dev_name, T = string(T), grids, Ns, n_theta, t_mins, t_meds, total_eigs, alpha, a)
 end
 
+function parse_recompute_flags(args)
+    recompute       = false
+    recompute_gpu   = false
+    recompute_lloyd = false
+
+    i = 1
+    while i <= length(args)
+        arg = args[i]
+        if arg == "--recompute-gpu" || arg == "--recompute=gpu"
+            recompute_gpu = true
+        elseif arg == "--recompute-lloyd" || arg == "--recompute=lloyd"
+            recompute_lloyd = true
+        elseif arg == "--recompute"
+            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "all")
+                target = args[i + 1]
+                i += 1
+                if target == "lloyd"
+                    recompute_lloyd = true
+                elseif target == "gpu"
+                    recompute_gpu = true
+                else
+                    recompute = true
+                end
+            else
+                recompute = true
+            end
+        end
+        i += 1
+    end
+    return (; recompute, recompute_gpu, recompute_lloyd)
+end
+
 function load_or_compute(;
     cache_file::String = CACHE_FILE,
     recompute::Bool = false,
     recompute_gpu::Bool = false,
+    recompute_lloyd::Bool = false,
 )
-    if !recompute && isfile(cache_file)
-        cached = deserialize(cache_file)
-        if !recompute_gpu
-            println("Loading cached results from $cache_file")
-            return cached
+    has_cache = isfile(cache_file)
+    cached    = has_cache ? deserialize(cache_file) : (;)
+    get_c(k)  = haskey(cached, k) ? getfield(cached, k) : nothing
+
+    if !recompute && !recompute_gpu && !recompute_lloyd && has_cache
+        println("Loading cached results from $cache_file")
+        return cached
+    end
+
+    if !recompute && (recompute_gpu || recompute_lloyd)
+        strong       = get_c(:strong)
+        scaling      = get_c(:scaling)
+        gpu_f64      = get_c(:gpu_f64)
+        gpu_f32      = get_c(:gpu_f32)
+        lloyd_strong = get_c(:lloyd_strong)
+
+        if recompute_gpu
+            println("Keeping cached CPU results; recomputing GPU benchmarks...")
+            gpu_f64 = CUDA.functional() ? compute_gpu_scaling(; T = Float64) : nothing
+            gpu_f32 = CUDA.functional() ? compute_gpu_scaling(; T = Float32) : nothing
         end
-        println("Keeping cached CPU results; recomputing GPU benchmarks...")
-        gpu_f64 = CUDA.functional() ? compute_gpu_scaling(; T = Float64) : nothing
-        gpu_f32 = CUDA.functional() ? compute_gpu_scaling(; T = Float32) : nothing
-        results = (; strong = cached.strong, scaling = cached.scaling, gpu_f64, gpu_f32)
+        if recompute_lloyd
+            println("Keeping existing cache; recomputing Lloyd's mirror strong scaling...")
+            lloyd_strong = compute_strong_scaling(; problem = "lloyd")
+        end
+
+        results = (; strong, scaling, gpu_f64, gpu_f32, lloyd_strong)
         serialize(cache_file, results)
         println("Updated $cache_file")
         return results
     end
 
-    strong  = compute_strong_scaling()
-    scaling = compute_grid_scaling()
-    gpu_f64 = CUDA.functional() ? compute_gpu_scaling(; T = Float64) : nothing
-    gpu_f32 = CUDA.functional() ? compute_gpu_scaling(; T = Float32) : nothing
+    strong       = compute_strong_scaling(; problem = "waveguide")
+    scaling      = compute_grid_scaling()
+    gpu_f64      = CUDA.functional() ? compute_gpu_scaling(; T = Float64) : nothing
+    gpu_f32      = CUDA.functional() ? compute_gpu_scaling(; T = Float32) : nothing
+    lloyd_strong = compute_strong_scaling(; problem = "lloyd")
 
     if !CUDA.functional()
         @warn "CUDA is not functional on this machine; skipping GPU benchmarks."
     end
 
-    results = (; strong, scaling, gpu_f64, gpu_f32)
+    results = (; strong, scaling, gpu_f64, gpu_f32, lloyd_strong)
     serialize(cache_file, results)
     println("Saved results to $cache_file")
     return results
@@ -322,12 +417,16 @@ end
 # -------------------------------------------------------------------------
 # Plotting functions
 # -------------------------------------------------------------------------
-function plot_strong_scaling(s; savepath::String = "waveguide_speedup.pdf")
+function plot_strong_scaling(
+    s;
+    title::String = "Waveguide Eigenray Strong Scaling (8 cores / 16 threads)",
+    savepath::String = "waveguide_speedup.pdf",
+)
     p = plot(
         s.thread_counts, s.speedup;
         marker = :circle, lw = 2, label = "Measured speedup",
         xlabel = "Threads", ylabel = "Speedup (T₁ / Tₚ)",
-        title = "Waveguide Eigenray Strong Scaling (8 cores / 16 threads)",
+        title = title,
         xticks = s.thread_counts, legend = :topleft, framestyle = :box,
     )
     plot!(p, s.thread_counts, Float64.(s.thread_counts); ls = :dash, color = :gray, label = "Ideal linear")
@@ -371,15 +470,35 @@ function plot_grid_scaling(
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__()
-    recompute     = "--recompute" in ARGS
-    recompute_gpu = "--recompute-gpu" in ARGS
-    results       = load_or_compute(; recompute = recompute, recompute_gpu = recompute_gpu)
+    flags   = parse_recompute_flags(ARGS)
+    results = load_or_compute(;
+        recompute       = flags.recompute,
+        recompute_gpu   = flags.recompute_gpu,
+        recompute_lloyd = flags.recompute_lloyd,
+    )
 
-    gpu_f64 = haskey(results, :gpu_f64) ? results.gpu_f64 : nothing
-    gpu_f32 = haskey(results, :gpu_f32) ? results.gpu_f32 : nothing
+    strong       = haskey(results, :strong)       ? results.strong       : nothing
+    scaling      = haskey(results, :scaling)      ? results.scaling      : nothing
+    gpu_f64      = haskey(results, :gpu_f64)      ? results.gpu_f64      : nothing
+    gpu_f32      = haskey(results, :gpu_f32)      ? results.gpu_f32      : nothing
+    lloyd_strong = haskey(results, :lloyd_strong) ? results.lloyd_strong : nothing
 
-    p_spd = plot_strong_scaling(results.strong)
-    p_scl = plot_grid_scaling(results.scaling; gpu_f64 = gpu_f64, gpu_f32 = gpu_f32)
-    display(p_spd)
-    display(p_scl)
+    lloyd_only = flags.recompute_lloyd && !flags.recompute && !flags.recompute_gpu
+
+    if !lloyd_only && !isnothing(strong)
+        p_spd = plot_strong_scaling(strong)
+        display(p_spd)
+    end
+    if !lloyd_only && !isnothing(scaling)
+        p_scl = plot_grid_scaling(scaling; gpu_f64 = gpu_f64, gpu_f32 = gpu_f32)
+        display(p_scl)
+    end
+    if !isnothing(lloyd_strong)
+        p_lloyd = plot_strong_scaling(
+            lloyd_strong;
+            title = "Lloyd's Mirror Eigenray Strong Scaling (8 cores / 16 threads)",
+            savepath = "lloyds_mirror_speedup.pdf",
+        )
+        display(p_lloyd)
+    end
 end
