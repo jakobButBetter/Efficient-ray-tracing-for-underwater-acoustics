@@ -1,4 +1,7 @@
-include("ray_tracing.jl")
+@isdefined(RayTracing) || include("ray_tracing.jl")
+using .RayTracing
+using StaticArrays
+using DifferentialEquations
 using Statistics
 using Serialization
 
@@ -59,7 +62,7 @@ function waveguide_eigenray_only(
                 caustic_callback(),
                 range_stop_callback(x0, r1),
             )
-        prob_dyn = ODEProblem(ray_rhs, launch(env, x0, 0.0, phi), (0.0, t_max), env)
+        prob_dyn = ODEProblem(ray_rhs, RayTracing.launch(env, x0, 0.0, phi), (0.0, t_max), env)
         integ_dyn = init(
             prob_dyn, Tsit5();
             callback = cb_dyn,
@@ -210,7 +213,7 @@ function trace_massive_fan(
                 flat_reflection_callback(save_positions = (false, false)),
                 caustic_callback(),
             )
-            prob  = ODEProblem(ray_rhs, launch(env, x0, 0.0, phi), (0.0, t_max), env)
+            prob  = ODEProblem(ray_rhs, RayTracing.launch(env, x0, 0.0, phi), (0.0, t_max), env)
             integ = init(
                 prob, Tsit5();
                 callback = cb,
@@ -221,7 +224,7 @@ function trace_massive_fan(
                 abstol = abstol,
             )
             for i in tid:nt:n_rays
-                reinit!(integ, launch(env, x0, Float64(thetas[i]), phi); t0 = 0.0, erase_sol = false)
+                reinit!(integ, RayTracing.launch(env, x0, Float64(thetas[i]), phi); t0 = 0.0, erase_sol = false)
                 solve!(integ)
                 @inbounds out[i] = integ.u
             end
@@ -273,7 +276,7 @@ end
 
 using Plots
 using CUDA
-include("ray_tracing_gpu.jl")
+@isdefined(RayTracingGPU) || include("ray_tracing_gpu.jl")
 
 function make_waveguide_env_gpu(H::Real = 100.0; T::Type{<:AbstractFloat} = Float64)
     ssp  = RayTracingGPU.LinearSoundSpeed(T(1500.0), zero(T))

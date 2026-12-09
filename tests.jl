@@ -1,4 +1,8 @@
-include("ray_tracing.jl")
+@isdefined(RayTracing) || include("ray_tracing.jl")
+using .RayTracing
+using StaticArrays
+using DifferentialEquations
+using LinearAlgebra
 include("analytical_solutions.jl")
 using Statistics
 using Plots
@@ -61,7 +65,7 @@ function eigenray_field_u(
             caustic_callback(),
             range_stop_callback(x0, r1),
         )
-        prob_base = ODEProblem(ray_rhs, launch(env, x0, 0.0, phi), (0.0, t_max), env)
+        prob_base = ODEProblem(ray_rhs, RayTracing.launch(env, x0, 0.0, phi), (0.0, t_max), env)
 
         u_cached = trace_fan_ensemble(
             prob_base, x0, r1, thetas, phi, cb;
@@ -300,7 +304,7 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
 
     cb_func = make_callbacks()                       # reflections + caustics (default)
 
-    u0      = launch(env_A, x0, theta, phi)
+    u0      = RayTracing.launch(env_A, x0, theta, phi)
     tspan   = (0.0, 0.7)
     dt_save = 1e-2
 
@@ -314,7 +318,7 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     angle_pairs = vec(collect(Iterators.product(thetas, phis)))
     n_rays      = length(angle_pairs)
 
-    u0_base   = launch(env_A, x0, angle_pairs[1][1], angle_pairs[1][2])
+    u0_base   = RayTracing.launch(env_A, x0, angle_pairs[1][1], angle_pairs[1][2])
     prob_base = ODEProblem(ray_rhs, u0_base, tspan, env_A; callback = cb_func)
 
     ens_prob = build_ensemble(prob_base, x0, angle_pairs)

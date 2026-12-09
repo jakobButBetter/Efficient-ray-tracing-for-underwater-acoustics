@@ -1,10 +1,23 @@
+module RayTracing
+
 using StaticArrays
 using ForwardDiff
-using Interpolations
 using DifferentialEquations
-using Plots
 using LinearAlgebra
 using Roots
+
+export AbstractSoundSpeed, LinearSoundSpeed, N2LinearSoundSpeed
+export AbstractTopography, AbstractBC, Rigid, PressureRelease
+export Boundary, Domain, Environment
+export bc_phase_shift, domain_g, hit_phase_shift
+export sound_speed, grad_c, hess_c
+export ray_tube_area, ray_rhs_kinematic, ray_rhs, launch_kinematic, launch, build_ensemble
+export reflect_vec, reflect_perturbed_slowness
+export kinematic_reflection_callback, flat_reflection_callback, caustic_callback
+export ray_phase, kinematic_range_stop_callback, range_stop_callback
+export make_callbacks, build_ray_problem
+export trace_fan_kinematic, find_eigenrays_kinematic, find_eigenrays, trace_fan_ensemble
+export ray_amplitude, coherent_pressure, incoherent_pressure, transmission_loss
 
 abstract type AbstractSoundSpeed end
 abstract type AbstractTopography end
@@ -667,3 +680,5 @@ end
     mag = abs(P) / S0
     return mag > 0.0 ? -20.0 * log10(mag) : NaN
 end
+
+end # module
