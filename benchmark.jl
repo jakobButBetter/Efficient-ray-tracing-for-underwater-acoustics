@@ -2,6 +2,9 @@
 using .RayTracing
 using StaticArrays
 using DifferentialEquations
+using Roots
+using Profile
+using Printf
 using Statistics
 using Serialization
 
@@ -247,6 +250,23 @@ function time_massive_fan(n_rays::Int; t_max::Float64 = 1.5, reps::Int = 3)
     return minimum(times), median(times), n_rays
 end
 
+function measure_cpu_gc_stats(nr::Int, nz::Int; n_theta::Int = 801, reps::Int = 2)
+    env = make_waveguide_env(100.0)
+    r_w, z_w = make_domain_grid(4, 4)
+    waveguide_eigenray_only(r_w, z_w, 50.0, env; n_theta = 51)
+
+    r, z = make_domain_grid(nr, nz)
+    best_t, best_gc, best_b = Inf, 0.0, 0
+    for _ in 1:reps
+        GC.gc()
+        st = @timed waveguide_eigenray_only(r, z, 50.0, env; n_theta = n_theta)
+        if st.time < best_t
+            best_t, best_gc, best_b = st.time, st.gctime, st.bytes
+        end
+    end
+    return best_t, best_gc, best_b
+end
+
 # -------------------------------------------------------------------------
 # Worker mode (exits before loading CUDA)
 # -------------------------------------------------------------------------
@@ -257,6 +277,14 @@ if "--worker" in ARGS
     n_theta = parse(Int, ARGS[5])
     reps    = parse(Int, ARGS[6])
     outfile = ARGS[7]
+
+    if problem == "gc_stats"
+        t_tot, t_gc, n_bytes = measure_cpu_gc_stats(nr, nz; n_theta = n_theta)
+        open(outfile, "w") do io
+            println(io, "$(Threads.nthreads()) $t_tot $t_gc $n_bytes")
+        end
+        exit(0)
+    end
 
     t_min, t_med, total_eigs = if problem == "lloyd"
         time_lloyds_eigenrays(nr, nz; n_theta = n_theta, reps = reps)
@@ -551,6 +579,522 @@ function compute_gpu_scaling(;
     return (; problem, dev_name, T = string(T), grids, Ns, n_theta, t_mins, t_meds, total_eigs, alpha, a)
 end
 
+# -------------------------------------------------------------------------
+# CPU & GPU Profiling Functions
+# -------------------------------------------------------------------------
+function _profile_cpu_stages(
+    nr::Int, nz::Int;
+    problem::String = "waveguide",
+    n_theta::Int = 801,
+    theta_max::Float64 = deg2rad(50.0),
+    r_tol::Float64 = 1e-3,
+    z_tol::Float64 = 1e-4,
+    theta_tol::Float64 = 1e-10,
+    max_iter::Int = 100,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+    reltol_kin::Float64 = 1e-8,
+    abstol_kin::Float64 = 1e-10,
+    _warmup::Bool = true,
+)
+    if _warmup
+        _profile_cpu_stages(4, 4; problem = problem, n_theta = 51, _warmup = false)
+    end
+    is_free     = problem == "free"
+    env         = is_free ? make_free_space_env() : make_waveguide_env(100.0)
+    reflections = !is_free
+    z_s         = 50.0
+    x0          = SVector(0.0, 0.0, z_s)
+    phi         = 0.0
+    c0          = sound_speed(env.ssp, x0)
+    thetas      = range(-theta_max, theta_max; length = n_theta)
+
+    r, z      = make_domain_grid(nr, nz)
+    r_vals    = collect(Float64.(r))
+    col_times = zeros(Float64, nr)
+    t_setup   = 0.0
+    t_fan     = 0.0
+    t_brent   = 0.0
+    t_dyn     = 0.0
+    n_eigs    = 0
+
+    for i in 1:nr
+        tc0 = time_ns()
+        r1  = Float64(r[i])
+        r1 <= 0.0 && continue
+
+        t_max = 1.25 * (r1 / (c0 * cos(theta_max))) + 0.05
+
+        ts0 = time_ns()
+        cb_kin = reflections ?
+            CallbackSet(
+                kinematic_reflection_callback(save_positions = (false, false)),
+                kinematic_range_stop_callback(x0, r1),
+            ) :
+            CallbackSet(kinematic_range_stop_callback(x0, r1))
+        prob_kin = ODEProblem(ray_rhs_kinematic, launch_kinematic(env, x0, 0.0, phi), (0.0, t_max), env)
+        cb_dyn = reflections ?
+            CallbackSet(
+                flat_reflection_callback(save_positions = (false, false)),
+                caustic_callback(),
+                range_stop_callback(x0, r1),
+            ) :
+            CallbackSet(
+                caustic_callback(),
+                range_stop_callback(x0, r1),
+            )
+        prob_dyn  = ODEProblem(ray_rhs, RayTracing.launch(env, x0, 0.0, phi), (0.0, t_max), env)
+        integ_dyn = init(
+            prob_dyn, Tsit5();
+            callback = cb_dyn,
+            save_everystep = false,
+            save_start = false,
+            reltol = reltol,
+            abstol = abstol,
+        )
+        t_setup += (time_ns() - ts0) * 1e-9
+
+        tf0 = time_ns()
+        z_cached, integ_kin = trace_fan_kinematic(
+            prob_kin, x0, r1, thetas, phi, cb_kin;
+            r_tol = r_tol,
+            reltol = reltol_kin,
+            abstol = abstol_kin,
+        )
+        t_fan += (time_ns() - tf0) * 1e-9
+
+        t0_ode = integ_kin.sol.prob.tspan[1]
+        trace_kin = theta -> begin
+            reinit!(integ_kin, launch_kinematic(env, x0, theta, phi); t0 = t0_ode, erase_sol = true)
+            solve!(integ_kin)
+            u_end = integ_kin.u
+            r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+            return abs(r_end - r1) > r_tol ? NaN : u_end[3]
+        end
+
+        n_int = length(thetas) - 1
+        for j in 1:nz
+            z1 = Float64(z[j])
+            tb0 = time_ns()
+            sol_thetas = Float64[]
+            for k in 1:n_int
+                zl = z_cached[k][1]
+                zr = z_cached[k + 1][1]
+                dl = zl - z1
+                dr = zr - z1
+                if abs(dl) <= z_tol
+                    push!(sol_thetas, Float64(thetas[k]))
+                    continue
+                end
+                if isnan(zl) || isnan(zr) || abs(dr) <= z_tol
+                    continue
+                end
+                if signbit(dl) != signbit(dr)
+                    tl = Float64(thetas[k])
+                    tr = Float64(thetas[k + 1])
+                    f = let tl = tl, tr = tr, dl = dl, dr = dr, z1 = z1
+                        th -> (th == tl ? dl : (th == tr ? dr : trace_kin(th) - z1))
+                    end
+                    th_sol = solve(Roots.ZeroProblem(f, (tl, tr)), Roots.Brent();
+                                   atol = z_tol, xatol = theta_tol, maxiters = max_iter)
+                    if !isnan(th_sol) && abs(trace_kin(th_sol) - z1) <= z_tol
+                        push!(sol_thetas, th_sol)
+                    end
+                end
+            end
+            if abs(z_cached[end][1] - z1) <= z_tol
+                push!(sol_thetas, Float64(thetas[end]))
+            end
+            t_brent += (time_ns() - tb0) * 1e-9
+
+            td0 = time_ns()
+            for th in sol_thetas
+                reinit!(integ_dyn, RayTracing.launch(env, x0, th, phi); t0 = t0_ode, erase_sol = true)
+                solve!(integ_dyn)
+                n_eigs += 1
+            end
+            t_dyn += (time_ns() - td0) * 1e-9
+        end
+        col_times[i] = (time_ns() - tc0) * 1e-9
+    end
+
+    return (; problem, nr, nz, n_theta, t_setup, t_fan, t_brent, t_dyn, n_eigs, r_vals, col_times)
+end
+
+function _is_idle_frame(sf)
+    fn   = lowercase(string(sf.func))
+    file = lowercase(string(sf.file))
+    return sf.from_c && (
+        occursin("waitfor", fn) || occursin("ntdll", file) || occursin("pthread_cond_wait", fn) ||
+        occursin("epoll_wait", fn) || occursin("kevent", fn) || occursin("sleep", fn) ||
+        occursin("task_get_next", fn)
+    )
+end
+
+function _classify_cpu_frame(sf)
+    fn   = lowercase(string(sf.func))
+    file = lowercase(string(sf.file))
+    if sf.from_c && (occursin("gc", fn) || occursin("alloc", fn) || occursin("malloc", fn) || occursin("sweep", fn) || occursin("mark", fn))
+        return "GC & Allocator"
+    end
+    if occursin("ray_rhs", fn) || occursin("sound_speed", fn) || occursin("grad_c", fn) ||
+       occursin("hess_c", fn) || occursin("ray_tube_area", fn) || fn == "launch" || fn == "launch_kinematic"
+        return "Ray Physics RHS"
+    end
+    if occursin("forwarddiff", file) || occursin("reflection", fn) || occursin("reflect_", fn) ||
+       occursin("domain_g", fn) || occursin("_min_g", fn) || occursin("hit_phase_shift", fn)
+        return "Reflections & AD"
+    end
+    if occursin("roots", file) || occursin("brent", fn) || occursin("find_eigenrays", fn)
+        return "Root Finding (Brent)"
+    end
+    if occursin("ordinarydiffeq", file) || occursin("diffeqbase", file) || occursin("scimlbase", file) ||
+       occursin("tsit5", fn) || occursin("callback", fn) || occursin("perform_step", fn) ||
+       occursin("solve", fn) || occursin("reinit", fn)
+        return "ODE Solver & Callbacks"
+    end
+    return nothing
+end
+
+function _sample_cpu_functions(nr::Int, nz::Int; n_theta::Int = 801)
+    env = make_waveguide_env(100.0)
+    r_w, z_w = make_domain_grid(4, 4)
+    waveguide_eigenray_only(r_w, z_w, 50.0, env; n_theta = 51)
+
+    r, z = make_domain_grid(nr, nz)
+    Profile.clear()
+    Profile.init(; delay = 0.001)
+    GC.gc()
+    Profile.@profile waveguide_eigenray_only(r, z, 50.0, env; n_theta = n_theta)
+
+    data = Profile.fetch()
+    cats = [
+        "ODE Solver & Callbacks",
+        "Reflections & AD",
+        "Ray Physics RHS",
+        "Root Finding (Brent)",
+        "GC & Allocator",
+        "Other / Runtime",
+    ]
+    counts = Dict(c => 0 for c in cats)
+    cache  = Dict{UInt, Symbol}()
+    catmap = Dict{UInt, String}()
+    total_samples = 0
+
+    i = 1
+    n = length(data)
+    while i <= n
+        j = i
+        while j <= n && data[j] != UInt(0)
+            j += 1
+        end
+        if j > i
+            # Skip idle/sleeping worker threads (e.g., ZwWaitForAlertByThreadId on Windows)
+            leaf_ip = data[i]
+            leaf_status = get!(cache, leaf_ip) do
+                frames = Profile.lookup(leaf_ip)
+                for sf in frames
+                    _is_idle_frame(sf) && return :idle
+                end
+                for sf in frames
+                    c = _classify_cpu_frame(sf)
+                    if c !== nothing
+                        catmap[leaf_ip] = c
+                        return :matched
+                    end
+                end
+                return :none
+            end
+            if leaf_status == :idle
+                i = j + 1
+                continue
+            end
+
+            matched = leaf_status == :matched ? catmap[leaf_ip] : "Other / Runtime"
+            if leaf_status != :matched
+                for k in (i + 1):(j - 1)
+                    ip = data[k]
+                    st = get!(cache, ip) do
+                        frames = Profile.lookup(ip)
+                        for sf in frames
+                            c = _classify_cpu_frame(sf)
+                            if c !== nothing
+                                catmap[ip] = c
+                                return :matched
+                            end
+                        end
+                        return :none
+                    end
+                    if st == :matched
+                        matched = catmap[ip]
+                        break
+                    end
+                end
+            end
+            counts[matched] += 1
+            total_samples += 1
+        end
+        i = j + 1
+    end
+
+    pcts = [total_samples > 0 ? 100.0 * counts[c] / total_samples : 0.0 for c in cats]
+    return (; categories = cats, pcts, total_samples)
+end
+
+function compute_cpu_profile(;
+    nr_stage::Int = 60,
+    nz_stage::Int = 30,
+    n_theta::Int = 801,
+    gc_threads = [1, 2, 4, 8, 16],
+    nr_gc::Int = 50,
+    nz_gc::Int = 25,
+)
+    println("\n=== CPU Profiling (stages, sampling, load skew, GC vs threads) ===")
+    wg_stages   = _profile_cpu_stages(nr_stage, nz_stage; problem = "waveguide", n_theta = n_theta)
+    free_stages = _profile_cpu_stages(nr_stage, nz_stage; problem = "free",      n_theta = n_theta)
+    @printf("  Waveguide stages: setup=%.2fs fan=%.2fs brent=%.2fs dyn=%.2fs\n",
+            wg_stages.t_setup, wg_stages.t_fan, wg_stages.t_brent, wg_stages.t_dyn)
+    @printf("  FreeSpace stages: setup=%.2fs fan=%.2fs brent=%.2fs dyn=%.2fs\n",
+            free_stages.t_setup, free_stages.t_fan, free_stages.t_brent, free_stages.t_dyn)
+
+    sampling = _sample_cpu_functions(nr_stage, nz_stage; n_theta = n_theta)
+    println("  Sampling profile ($(sampling.total_samples) samples):")
+    for (c, p) in zip(sampling.categories, sampling.pcts)
+        @printf("    %-24s %5.1f%%\n", c, p)
+    end
+
+    julia_exe = Base.julia_cmd()
+    script    = @__FILE__
+    gc_times  = Float64[]
+    gc_pcts   = Float64[]
+    alloc_gbs = Float64[]
+    alloc_gb  = Float64[]
+    for nt in gc_threads
+        outfile = tempname()
+        run(`$julia_exe -t $nt $script --worker gc_stats $nr_gc $nz_gc $n_theta 1 $outfile`)
+        parts = split(strip(read(outfile, String)))
+        rm(outfile; force = true)
+        t_tot   = parse(Float64, parts[2])
+        t_gc    = parse(Float64, parts[3])
+        n_bytes = parse(Float64, parts[4])
+        gb      = n_bytes / 1e9
+        push!(gc_times, t_tot)
+        push!(gc_pcts, 100.0 * t_gc / t_tot)
+        push!(alloc_gb, gb)
+        push!(alloc_gbs, gb / t_tot)
+        @printf("  GC/alloc threads=%2d | time=%.3fs | gc=%.1f%% | alloc=%.2f GB (%.2f GB/s)\n",
+                nt, t_tot, 100.0 * t_gc / t_tot, gb, gb / t_tot)
+    end
+
+    return (;
+        wg_stages,
+        free_stages,
+        sampling,
+        gc_threads = collect(gc_threads),
+        gc_times,
+        gc_pcts,
+        alloc_gb,
+        alloc_gbs,
+    )
+end
+
+function _gpu_hw_specs()
+    dev            = CUDA.device()
+    dev_name       = CUDA.name(dev)
+    nsm            = attribute(dev, CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    clock_ghz      = attribute(dev, CUDA.DEVICE_ATTRIBUTE_CLOCK_RATE) / 1e6
+    mem_clock_hz   = Float64(attribute(dev, CUDA.DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE)) * 1e3
+    bus_bits       = attribute(dev, CUDA.DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH)
+    max_threads_sm = attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)
+    max_regs_sm    = attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR)
+    cc             = capability(dev)
+
+    # Cores per SM by compute capability (FP32, FP64)
+    fp32_per_sm, fp64_per_sm = if cc.major == 8 && cc.minor == 0
+        (64, 32)   # A100
+    elseif cc.major == 8 && cc.minor >= 6
+        (128, 2)   # Ampere / Ada consumer (e.g., RTX 30xx/40xx: 1:64 FP64)
+    elseif cc.major == 7 && cc.minor == 0
+        (64, 32)   # V100
+    elseif cc.major == 7 && cc.minor == 5
+        (64, 2)    # Turing (RTX 20xx)
+    elseif cc.major == 9
+        (128, 64)  # Hopper
+    else
+        (64, 2)
+    end
+
+    peak_bw_gbs     = 2.0 * mem_clock_hz * (bus_bits / 8.0) / 1e9
+    peak_fp32_gflops = nsm * fp32_per_sm * 2.0 * clock_ghz
+    peak_fp64_gflops = nsm * fp64_per_sm * 2.0 * clock_ghz
+    return (; dev_name, nsm, clock_ghz, peak_bw_gbs, peak_fp32_gflops, peak_fp64_gflops, max_threads_sm, max_regs_sm, cc = "$(cc.major).$(cc.minor)")
+end
+
+function _profile_gpu_run(
+    nr::Int, nz::Int;
+    problem::String = "waveguide",
+    T::Type{<:AbstractFloat} = Float64,
+    theta_max::Float64 = deg2rad(50.0),
+    n_theta::Int = 801,
+    omega::Float64 = 2.0 * pi * 500.0,
+)
+    is_free  = problem == "free"
+    env      = is_free ? make_free_space_env_gpu(; T = T) : make_waveguide_env_gpu(100.0; T = T)
+    z_s      = 50.0
+    max_eigs = is_free ? 4 : 30
+
+    kw = T === Float64 ? (;
+        theta_max = theta_max,
+        r_tol = 1e-3,
+        z_tol = 1e-4,
+        theta_tol = 1e-10,
+        reltol_kin = 1e-8,
+        abstol_kin = 1e-10,
+        reltol_dyn = 1e-10,
+        abstol_dyn = 1e-12,
+        max_eigs_per_pt = max_eigs,
+    ) : (;
+        theta_max = theta_max,
+        r_tol = 1e-3,
+        z_tol = 1e-4,
+        max_eigs_per_pt = max_eigs,
+    )
+
+    r_w, z_w = make_domain_grid(4, 4)
+    CUDA.@sync RayTracingGPU.eigenray_tl_gpu(r_w, z_w, z_s, omega, env; T = T, n_theta = 51, kw...)
+
+    r, z    = make_domain_grid(nr, nz)
+    res_ref = Ref{Any}(nothing)
+    CUDA.reclaim()
+    prof = CUDA.@profile external = false begin
+        res_ref[] = CUDA.@sync RayTracingGPU.eigenray_tl_gpu(r, z, z_s, omega, env; T = T, n_theta = n_theta, kw...)
+    end
+    res = res_ref[]
+
+    stages = ["fan_kernel!", "bracket_kernel!", "brent_kernel!", "eigenray_pressure_kernel!", "Memcpy / Fill"]
+    times_ms  = Dict(s => 0.0 for s in stages)
+    regs      = Dict(s => 0   for s in stages)
+    lmem_b    = Dict(s => 0   for s in stages)
+    blk_th    = Dict(s => 0   for s in stages)
+    n_threads = Dict(s => 0   for s in stages)
+
+    d = prof.device
+    for i in eachindex(d.name)
+        nm = d.name[i]
+        dt = (d.stop[i] - d.start[i]) * 1e3
+        st = if occursin("fan_kernel", nm)
+            "fan_kernel!"
+        elseif occursin("bracket_kernel", nm)
+            "bracket_kernel!"
+        elseif occursin("brent_kernel", nm)
+            "brent_kernel!"
+        elseif occursin("eigenray_pressure_kernel", nm)
+            "eigenray_pressure_kernel!"
+        else
+            "Memcpy / Fill"
+        end
+        times_ms[st] += dt
+        if !ismissing(d.registers[i])
+            regs[st] = max(regs[st], Int(d.registers[i]))
+        end
+        if !ismissing(d.local_mem[i])
+            lmem_b[st] = max(lmem_b[st], Int(d.local_mem[i].thread))
+        end
+        if !ismissing(d.block[i]) && !ismissing(d.grid[i])
+            bt = Int(d.block[i].x) * Int(d.block[i].y) * Int(d.block[i].z)
+            gb = Int(d.grid[i].x)  * Int(d.grid[i].y)  * Int(d.grid[i].z)
+            blk_th[st]    = bt
+            n_threads[st] = max(n_threads[st], bt * gb)
+        end
+    end
+
+    hw = _gpu_hw_specs()
+    occ_pct = Dict{String, Float64}()
+    for s in stages[1:4]
+        bt = blk_th[s]
+        rg = regs[s]
+        if bt > 0 && rg > 0
+            # Register allocation granularity is 256 regs per warp (32 threads) on Volta/Ampere/Ada
+            warps_per_blk   = cld(bt, 32)
+            regs_per_warp   = cld(rg * 32, 256) * 256
+            regs_per_blk    = regs_per_warp * warps_per_blk
+            max_blks_regs   = hw.max_regs_sm ÷ max(1, regs_per_blk)
+            max_blks_th     = hw.max_threads_sm ÷ bt
+            active_blks     = min(max_blks_regs, max_blks_th, 16)
+            occ_pct[s]      = 100.0 * (active_blks * bt) / hw.max_threads_sm
+        else
+            occ_pct[s] = 0.0
+        end
+    end
+
+    # First-order global-memory traffic & FLOP estimates for Roofline classification
+    szT = sizeof(T)
+    szB = sizeof(RayTracingGPU.Bracket{T})
+    n_brk = res.n_brackets
+    n_eig = sum(res.counts)
+
+    # Bytes transferred between global VRAM and SMs per kernel
+    bytes_fan     = Float64(n_theta * nr * szT)
+    # bracket_kernel! streams z_cached column per receiver (L2-cached across nz, minimum 1× read + output brackets;
+    # upper bound nz× reads; use effective L1/L2 traffic = nr * n_theta * szT + nr * nz * n_theta * szT / 8 + n_brk * szB)
+    bytes_bracket = Float64(nr * n_theta * szT + nr * nz * szT + n_brk * szB)
+    bytes_brent   = Float64(n_brk * (szB + 3 * szT))
+    bytes_dyn     = Float64(n_eig * (szB + 6 * szT + 4))
+
+    # Estimated FLOPs per kernel (DP5 6-state ≈ 260 FLOPs/step, 18-state ≈ 980 FLOPs/step;
+    # average waveguide ray to r_mid=1000m takes ~45 steps with reflections; Brent averages ~6 traces)
+    steps_avg  = is_free ? 10.0 : 45.0
+    flops_fan     = Float64(n_threads["fan_kernel!"]) * steps_avg * 260.0
+    flops_bracket = Float64(nr * nz * n_theta * 3.0)
+    flops_brent   = Float64(n_brk) * 6.0 * steps_avg * 260.0
+    flops_dyn     = Float64(n_eig) * steps_avg * 980.0
+
+    knames = stages[1:4]
+    k_bytes  = [bytes_fan, bytes_bracket, bytes_brent, bytes_dyn]
+    k_flops  = [flops_fan, flops_bracket, flops_brent, flops_dyn]
+    k_ai     = k_flops ./ max.(k_bytes, 1.0)
+    k_gflops = [times_ms[knames[i]] > 0 ? k_flops[i] / (times_ms[knames[i]] * 1e6) : 0.0 for i in 1:4]
+
+    return (;
+        problem,
+        T = string(T),
+        nr, nz, n_theta,
+        n_brackets = n_brk,
+        total_eigs = n_eig,
+        stages,
+        times_ms = [times_ms[s] for s in stages],
+        total_ms = sum(values(times_ms)),
+        kernel_names = knames,
+        registers = [regs[s] for s in knames],
+        local_mem_bytes = [lmem_b[s] for s in knames],
+        block_threads = [blk_th[s] for s in knames],
+        occupancy_pct = [occ_pct[s] for s in knames],
+        ai = k_ai,
+        gflops = k_gflops,
+    )
+end
+
+function compute_gpu_profile(; nr::Int = 100, nz::Int = 50, n_theta::Int = 801)
+    hw = _gpu_hw_specs()
+    println("\n=== GPU Profiling ($(hw.dev_name), $(hw.nsm) SMs, BW=$(round(hw.peak_bw_gbs; digits=1)) GB/s, FP64=$(round(hw.peak_fp64_gflops; digits=1)) GFLOP/s, FP32=$(round(hw.peak_fp32_gflops/1e3; digits=2)) TFLOP/s) ===")
+    wg_f64   = _profile_gpu_run(nr, nz; problem = "waveguide", T = Float64, n_theta = n_theta)
+    wg_f32   = _profile_gpu_run(nr, nz; problem = "waveguide", T = Float32, n_theta = n_theta)
+    free_f64 = _profile_gpu_run(nr, nz; problem = "free",      T = Float64, n_theta = n_theta)
+
+    for run in (wg_f64, wg_f32, free_f64)
+        @printf("  %-10s %-7s total=%.2f ms (fan=%.2f, bracket=%.2f, brent=%.2f, dyn=%.2f, mem=%.2f)\n",
+                run.problem, run.T, run.total_ms, run.times_ms...)
+    end
+    println("  Waveguide F64 registers & occupancy:")
+    for i in 1:4
+        @printf("    %-26s regs=%3d | spill=%4d B | blk=%3d | occ=%5.1f%% | F64/F32=%.1fx\n",
+                wg_f64.kernel_names[i], wg_f64.registers[i], wg_f64.local_mem_bytes[i],
+                wg_f64.block_threads[i], wg_f64.occupancy_pct[i],
+                wg_f64.times_ms[i] / max(wg_f32.times_ms[i], 1e-6))
+    end
+    return (; hw, wg_f64, wg_f32, free_f64)
+end
+
 function parse_recompute_flags(args)
     recompute             = false
     recompute_gpu         = false
@@ -559,6 +1103,7 @@ function parse_recompute_flags(args)
     recompute_free_strong = false
     recompute_weak        = false
     recompute_fan         = false
+    recompute_profile     = false
 
     i = 1
     while i <= length(args)
@@ -575,8 +1120,10 @@ function parse_recompute_flags(args)
             recompute_weak = true
         elseif arg == "--recompute-fan" || arg == "--recompute=fan"
             recompute_fan = true
+        elseif arg == "--recompute-profile" || arg == "--recompute=profile"
+            recompute_profile = true
         elseif arg == "--recompute"
-            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "all")
+            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "profile", "all")
                 target = args[i + 1]
                 i += 1
                 if target == "lloyd"
@@ -591,6 +1138,8 @@ function parse_recompute_flags(args)
                     recompute_weak = true
                 elseif target == "fan"
                     recompute_fan = true
+                elseif target == "profile"
+                    recompute_profile = true
                 else
                     recompute = true
                 end
@@ -600,7 +1149,7 @@ function parse_recompute_flags(args)
         end
         i += 1
     end
-    return (; recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong, recompute_weak, recompute_fan)
+    return (; recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong, recompute_weak, recompute_fan, recompute_profile)
 end
 
 function load_or_compute(;
@@ -612,17 +1161,18 @@ function load_or_compute(;
     recompute_free_strong::Bool = false,
     recompute_weak::Bool = false,
     recompute_fan::Bool = false,
+    recompute_profile::Bool = false,
 )
     has_cache = isfile(cache_file)
     cached    = has_cache ? deserialize(cache_file) : (;)
     get_c(k)  = haskey(cached, k) ? getfield(cached, k) : nothing
 
-    if !recompute && !recompute_gpu && !recompute_lloyd && !recompute_free && !recompute_free_strong && !recompute_weak && !recompute_fan && has_cache
+    if !recompute && !recompute_gpu && !recompute_lloyd && !recompute_free && !recompute_free_strong && !recompute_weak && !recompute_fan && !recompute_profile && has_cache
         println("Loading cached results from $cache_file")
         return cached
     end
 
-    if !recompute && (recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong || recompute_weak || recompute_fan)
+    if !recompute && (recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong || recompute_weak || recompute_fan || recompute_profile)
         strong         = get_c(:strong)
         scaling        = get_c(:scaling)
         gpu_f64        = get_c(:gpu_f64)
@@ -637,6 +1187,8 @@ function load_or_compute(;
         free_weak      = get_c(:free_weak)
         fan_strong     = get_c(:fan_strong)
         fan_weak       = get_c(:fan_weak)
+        cpu_profile    = get_c(:cpu_profile)
+        gpu_profile    = get_c(:gpu_profile)
 
         if recompute_gpu
             println("Keeping cached CPU results; recomputing GPU benchmarks...")
@@ -672,12 +1224,18 @@ function load_or_compute(;
             fan_strong = compute_fan_strong_scaling()
             fan_weak   = compute_fan_weak_scaling()
         end
+        if recompute_profile
+            println("Keeping existing cache; recomputing CPU & GPU profiling data...")
+            cpu_profile = compute_cpu_profile()
+            gpu_profile = CUDA.functional() ? compute_gpu_profile() : nothing
+        end
 
         results = (;
             strong, scaling, gpu_f64, gpu_f32, lloyd_strong,
             free_strong, free_scaling, free_gpu_f64, free_gpu_f32,
             waveguide_weak, lloyd_weak, free_weak,
             fan_strong, fan_weak,
+            cpu_profile, gpu_profile,
         )
         serialize(cache_file, results)
         println("Updated $cache_file")
@@ -698,6 +1256,8 @@ function load_or_compute(;
     free_weak      = compute_weak_scaling(; problem = "free")
     fan_strong     = compute_fan_strong_scaling()
     fan_weak       = compute_fan_weak_scaling()
+    cpu_profile    = compute_cpu_profile()
+    gpu_profile    = CUDA.functional() ? compute_gpu_profile() : nothing
 
     if !CUDA.functional()
         @warn "CUDA is not functional on this machine; skipping GPU benchmarks."
@@ -708,6 +1268,7 @@ function load_or_compute(;
         free_strong, free_scaling, free_gpu_f64, free_gpu_f32,
         waveguide_weak, lloyd_weak, free_weak,
         fan_strong, fan_weak,
+        cpu_profile, gpu_profile,
     )
     serialize(cache_file, results)
     println("Saved results to $cache_file")
@@ -808,6 +1369,228 @@ function plot_grid_scaling(
     return p
 end
 
+function plot_cpu_profile(cp; savepath::String = "cpu_profile.pdf")
+    # (a) Stage time breakdown (%) for Waveguide vs Free Space
+    wg   = cp.wg_stages
+    fr   = cp.free_stages
+    wg_t = [wg.t_setup, wg.t_fan, wg.t_brent, wg.t_dyn]
+    fr_t = [fr.t_setup, fr.t_fan, fr.t_brent, fr.t_dyn]
+    wg_p = 100.0 .* wg_t ./ max(sum(wg_t), 1e-12)
+    fr_p = 100.0 .* fr_t ./ max(sum(fr_t), 1e-12)
+    stage_labels = ["Setup", "Kinematic\nFan", "Bracket +\nBrent", "Dynamic\nTrace"]
+    x_pos = 1:4
+
+    p1 = bar(
+        x_pos .- 0.18, wg_p;
+        bar_width = 0.34, color = :steelblue,
+        label = @sprintf("Waveguide (%.2fs)", sum(wg_t)),
+        xticks = (x_pos, stage_labels),
+        ylabel = "Share of CPU Time [%]",
+        ylims = (0, max(maximum(wg_p), maximum(fr_p)) * 1.22),
+        title = "(a) CPU Stage Breakdown (1 thread)",
+        legend = :topright, framestyle = :box,
+    )
+    bar!(
+        p1, x_pos .+ 0.18, fr_p;
+        bar_width = 0.34, color = :darkorange,
+        label = @sprintf("Free Space (%.2fs)", sum(fr_t)),
+    )
+
+    # (b) Sampling profile (Profile.@profile, active compute samples only)
+    s     = cp.sampling
+    ord   = sortperm(s.pcts; rev = true)
+    short_cat = Dict(
+        "ODE Solver & Callbacks" => "ODE Solver\n& Callbacks",
+        "Reflections & AD"       => "Reflections\n& AD",
+        "Ray Physics RHS"        => "Ray Physics\nRHS",
+        "Root Finding (Brent)"   => "Brent\nRooting",
+        "GC & Allocator"         => "GC &\nAllocator",
+        "Other / Runtime"        => "Other /\nRuntime",
+    )
+    cats = [get(short_cat, c, c) for c in s.categories[ord]]
+    pcts = s.pcts[ord]
+    ymax_b = max(maximum(pcts) * 1.22, 10.0)
+    p2 = bar(
+        1:length(cats), pcts;
+        xticks = (1:length(cats), cats),
+        ylabel = "Active CPU Time [%]",
+        ylims = (0, ymax_b),
+        color = :teal, legend = false,
+        title = "(b) Function Sampling Profile ($(s.total_samples) active samples)",
+        framestyle = :box,
+        tickfontsize = 8,
+    )
+    for (idx, val) in enumerate(pcts)
+        annotate!(p2, idx, val + ymax_b * 0.03,
+                  text(@sprintf("%.1f%%", val), 8, :center))
+    end
+
+    # (c) Per-range column runtime (exposes O(r^2) load imbalance)
+    r_v = wg.r_vals
+    c_t = wg.col_times .* 1e3  # ms
+    r2_scale = sum(c_t .* (r_v .^ 2)) / max(sum(r_v .^ 4), 1e-12)
+    p3 = plot(
+        r_v, c_t;
+        lw = 2, marker = :circle, ms = 2.5, color = :crimson,
+        label = "Measured column time",
+        xlabel = "Receiver Range r [m]",
+        ylabel = "Column Runtime [ms]",
+        title = "(c) Work Skew Across Range Columns (Waveguide)",
+        legend = :topleft, framestyle = :box,
+    )
+    plot!(p3, r_v, r2_scale .* (r_v .^ 2); ls = :dash, lw = 1.6, color = :gray40, label = "O(r²) trend")
+
+    # (d) GC overhead (%) and heap allocation rate (GB/s) vs threads
+    ths = cp.gc_threads
+    p4 = plot(
+        ths, cp.alloc_gbs;
+        marker = :circle, lw = 2, color = :purple,
+        label = "Alloc rate [GB/s]",
+        xlabel = "CPU Threads",
+        ylabel = "Heap Alloc Rate [GB/s]",
+        xticks = ths,
+        ylims = (0, max(maximum(cp.alloc_gbs) * 1.25, 0.5)),
+        title = "(d) Memory Alloc Rate & GC Time vs. Threads",
+        legend = :topleft, framestyle = :box,
+    )
+    p4_r = twinx(p4)
+    plot!(
+        p4_r, ths, cp.gc_pcts;
+        marker = :square, lw = 2, ls = :dash, color = :darkorange,
+        label = "GC time [%]",
+        ylabel = "Stop-the-World GC [%]",
+        ylims = (0, max(maximum(cp.gc_pcts) * 1.35, 10.0)),
+        legend = :topright,
+    )
+
+    p = plot(p1, p2, p3, p4; layout = (2, 2), size = (1250, 840),
+             plot_title = "CPU Ray-Tracing Performance & Bottleneck Profile",
+             margin = 5Plots.mm, right_margin = 10Plots.mm)
+    savefig(p, savepath)
+    return p
+end
+
+function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
+    hw  = gp.hw
+    w64 = gp.wg_f64
+    w32 = gp.wg_f32
+    f64 = gp.free_f64
+
+    # (a) Per-stage GPU time breakdown (%) across Waveguide F64, Waveguide F32, Free F64
+    short_stages = ["Fan", "Bracket", "Brent", "Dynamic", "Memcpy/Fill"]
+    p_w64 = 100.0 .* w64.times_ms ./ max(w64.total_ms, 1e-12)
+    p_w32 = 100.0 .* w32.times_ms ./ max(w32.total_ms, 1e-12)
+    p_f64 = 100.0 .* f64.times_ms ./ max(f64.total_ms, 1e-12)
+    x_s   = 1:5
+
+    p1 = bar(
+        x_s .- 0.26, p_w64;
+        bar_width = 0.24, color = :steelblue,
+        label = @sprintf("WG F64 (%.1f ms)", w64.total_ms),
+        xticks = (x_s, short_stages),
+        ylabel = "Share of GPU Time [%]",
+        ylims = (0, 112),
+        title = "(a) GPU Kernel & Transfer Breakdown",
+        legend = :topleft, framestyle = :box,
+    )
+    bar!(p1, x_s,        p_w32; bar_width = 0.24, color = :darkorange,
+         label = @sprintf("WG F32 (%.1f ms)", w32.total_ms))
+    bar!(p1, x_s .+ 0.26, p_f64; bar_width = 0.24, color = :seagreen,
+         label = @sprintf("Free F64 (%.1f ms)", f64.total_ms))
+
+    # (b) Compute-bound vs Memory-bound empirical test: F64 -> F32 speedup per kernel
+    k_short  = ["fan", "bracket", "brent", "eigenray\npressure"]
+    speedups = [w64.times_ms[i] / max(w32.times_ms[i], 1e-6) for i in 1:4]
+    colors_b = [sp <= 2.5 ? :steelblue : :crimson for sp in speedups]
+    ymax_sp  = max(maximum(speedups) * 1.28, 6.0)
+
+    p2 = bar(
+        1:4, speedups;
+        color = colors_b, legend = false,
+        xticks = (1:4, k_short),
+        ylabel = "F64 / F32 Kernel Speedup [×]",
+        ylims = (0, ymax_sp),
+        title = "(b) Compute vs. Memory Bound (F64 → F32 Speedup)",
+        framestyle = :box,
+    )
+    hline!(p2, [2.0]; ls = :dash, lw = 1.6, color = :black)
+    annotate!(p2, 2.0, ymax_sp * 0.24,
+              text("dashed = 2× Mem-BW limit", 8, :center, :gray25))
+    for (i, sp) in enumerate(speedups)
+        tag = sp <= 2.5 ? "Mem-bound" : "Compute-bound"
+        annotate!(p2, i, sp + ymax_sp * 0.06,
+                  text(@sprintf("%.1f×\n(%s)", sp, tag), 7, :center))
+    end
+
+    # (c) GPU Roofline Model (Waveguide Float64)
+    ai_grid   = 10.0 .^ range(-2.0, 4.0; length = 300)
+    roof_fp64 = min.(hw.peak_bw_gbs .* ai_grid, hw.peak_fp64_gflops)
+    roof_fp32 = min.(hw.peak_bw_gbs .* ai_grid, hw.peak_fp32_gflops)
+    ridge64   = hw.peak_fp64_gflops / hw.peak_bw_gbs
+
+    p3 = plot(
+        ai_grid, roof_fp32;
+        xscale = :log10, yscale = :log10,
+        lw = 1.6, ls = :dash, color = :gray60,
+        label = @sprintf("FP32 Roof (%.1f TFLOP/s)", hw.peak_fp32_gflops / 1e3),
+        xlabel = "Arithmetic Intensity [FLOP / Byte]",
+        ylabel = "Performance [GFLOP/s]",
+        xlims = (1e-2, 1e4),
+        ylims = (1e-1, hw.peak_fp32_gflops * 3.0),
+        title = "(c) GPU Roofline (BW=$(round(hw.peak_bw_gbs; digits=0)) GB/s)",
+        legend = :topleft, framestyle = :box,
+        legendfontsize = 7,
+    )
+    plot!(p3, ai_grid, roof_fp64; lw = 2.4, color = :black,
+          label = @sprintf("FP64 Roof (%.0f GFLOP/s)", hw.peak_fp64_gflops))
+    vline!(p3, [ridge64]; ls = :dot, color = :gray40,
+           label = @sprintf("FP64 ridge (%.2f F/B)", ridge64))
+
+    markers = [:circle, :diamond, :square, :utriangle]
+    kcolors = [:seagreen, :steelblue, :darkorange, :crimson]
+    klabels = ["fan", "bracket", "brent", "dyn"]
+    y_mults = [0.45, 0.45, 0.45, 2.2]
+    for i in 1:4
+        ai_i = clamp(w64.ai[i], 1.5e-2, 7e3)
+        gf_i = clamp(w64.gflops[i], 1.5e-1, hw.peak_fp64_gflops * 1.1)
+        scatter!(p3, [ai_i], [gf_i]; marker = markers[i], ms = 7, color = kcolors[i], label = false)
+        annotate!(p3, ai_i, gf_i * y_mults[i], text(klabels[i], 8, :center, kcolors[i]))
+    end
+
+    # (d) Registers per thread & theoretical occupancy (Waveguide Float64)
+    ymax_r = max(maximum(w64.registers) * 1.28, 64.0)
+    p4 = bar(
+        (1:4) .- 0.18, Float64.(w64.registers);
+        bar_width = 0.34, color = :slateblue,
+        label = "Registers / thread",
+        xticks = (1:4, k_short),
+        ylabel = "Registers / Thread",
+        ylims = (0, ymax_r),
+        title = "(d) Register Pressure & Occupancy (WG F64)",
+        legend = :topleft, framestyle = :box,
+    )
+    for i in 1:4
+        spill_str = w64.local_mem_bytes[i] > 0 ? "\n($(w64.local_mem_bytes[i])B spill)" : ""
+        annotate!(p4, i - 0.18, w64.registers[i] + ymax_r * 0.05,
+                  text("$(w64.registers[i])$spill_str", 7, :center))
+    end
+    p4_r = twinx(p4)
+    bar!(
+        p4_r, (1:4) .+ 0.18, w64.occupancy_pct;
+        bar_width = 0.34, color = :goldenrod,
+        label = "Occupancy [%]",
+        ylabel = "Theoretical Occupancy [%]",
+        ylims = (0, 118.0),
+        legend = :topright,
+    )
+
+    p = plot(p1, p2, p3, p4; layout = (2, 2), size = (1250, 840),
+             plot_title = "GPU Ray-Tracing Profile ($(hw.dev_name), CC $(hw.cc))",
+             margin = 5Plots.mm, right_margin = 10Plots.mm)
+    savefig(p, savepath)
+    return p
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__()
     flags   = parse_recompute_flags(ARGS)
     results = load_or_compute(;
@@ -818,6 +1601,7 @@ if abspath(PROGRAM_FILE) == @__FILE__()
         recompute_free_strong = flags.recompute_free_strong,
         recompute_weak        = flags.recompute_weak,
         recompute_fan         = flags.recompute_fan,
+        recompute_profile     = flags.recompute_profile,
     )
 
     strong         = haskey(results, :strong)         ? results.strong         : nothing
@@ -834,8 +1618,10 @@ if abspath(PROGRAM_FILE) == @__FILE__()
     free_weak      = haskey(results, :free_weak)      ? results.free_weak      : nothing
     fan_strong     = haskey(results, :fan_strong)     ? results.fan_strong     : nothing
     fan_weak       = haskey(results, :fan_weak)       ? results.fan_weak       : nothing
+    cpu_profile    = haskey(results, :cpu_profile)    ? results.cpu_profile    : nothing
+    gpu_profile    = haskey(results, :gpu_profile)    ? results.gpu_profile    : nothing
 
-    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong || flags.recompute_weak || flags.recompute_fan
+    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong || flags.recompute_weak || flags.recompute_fan || flags.recompute_profile
     show_all   = !any_subset || flags.recompute || flags.recompute_gpu
 
     if show_all && !isnothing(strong)
@@ -911,5 +1697,13 @@ if abspath(PROGRAM_FILE) == @__FILE__()
             savepath = "fan_weak_scaling.pdf",
         )
         display(p_fan_weak)
+    end
+    if (show_all || flags.recompute_profile) && !isnothing(cpu_profile)
+        p_cpu_prof = plot_cpu_profile(cpu_profile; savepath = "cpu_profile.pdf")
+        display(p_cpu_prof)
+    end
+    if (show_all || flags.recompute_profile) && !isnothing(gpu_profile)
+        p_gpu_prof = plot_gpu_profile(gpu_profile; savepath = "gpu_profile.pdf")
+        display(p_gpu_prof)
     end
 end
