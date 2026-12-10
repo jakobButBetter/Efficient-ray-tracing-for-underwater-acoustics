@@ -280,6 +280,111 @@ function plot_err_vs_time(prob; reltol = 1e-10, abstol = 1e-12,
     return p
 end
 
+
+function plot_eigenrays(
+    env::Environment,
+    z_s::Float64,
+    r1::Float64,
+    z1::Float64;
+    z_top::Union{Nothing, Real} = 0.0,    # surface depth line (nothing to skip)
+    z_bot::Union{Nothing, Real} = nothing, # bottom depth line (e.g. H)
+    n_theta::Int = 2001,
+    n_save::Int = 600,
+    theta_lim::Tuple{Real, Real} = (-0.6, 0.6),#(-1.57, 1.57), # tighter limits for nicer looking graph, wider for more eigeinrays
+    r_tol::Float64 = 1e-3,
+    z_tol::Float64 = 1e-4,
+    theta_tol::Float64 = 1e-10,
+    max_iter::Int = 100,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+    savepath::Union{Nothing, AbstractString} = nothing,
+    n_plot::Union{Nothing, Int} = nothing,   # how many eigenrays to draw (nothing = all)
+    select::Symbol = :earliest,              # :earliest, :strongest, or :spread
+)
+    x0  = SVector(0.0, 0.0, z_s)
+    phi = 0.0
+    c0  = sound_speed(env.ssp, x0)
+
+    thetas = range(Float64(theta_lim[1]), Float64(theta_lim[2]), length = n_theta)
+
+    # Generous time limit: enough for several bounces
+    z_extent = isnothing(z_bot) ? 2 * abs(z_s) + abs(z1) + 1.0 : Float64(z_bot)
+    t_max    = 1.25 * hypot(r1, 4 * z_extent) / c0 * 3 + 0.05
+
+    cb = CallbackSet(
+        flat_reflection_callback(save_positions = (false, false)),
+        caustic_callback(),
+        range_stop_callback(x0, r1),
+    )
+    prob_base = ODEProblem(ray_rhs, launch(env, x0, 0.0, phi), (0.0, t_max), env)
+
+    # 1. Find the eigenrays
+    u_cached = trace_fan_ensemble(
+        prob_base, x0, r1, thetas, phi, cb;
+        r_tol = r_tol, reltol = reltol, abstol = abstol,
+        ensemble_alg = EnsembleSerial(),
+    )
+    eigs = find_eigenrays(
+        u_cached, thetas, z1, r1, x0, phi, prob_base, cb;
+        r_tol = r_tol, z_tol = z_tol, theta_tol = theta_tol,
+        max_iter = max_iter, reltol = reltol, abstol = abstol,
+    )
+
+    # 2. Re-trace each eigenray with saved points (and save at each bounce so corners are sharp)
+    cb_path = CallbackSet(
+        flat_reflection_callback(save_positions = (true, true)),
+        caustic_callback(),
+        range_stop_callback(x0, r1),
+    )
+
+    # 3. Choose which eigenrays to draw
+    n_found = length(eigs)
+    sel = if isnothing(n_plot) || n_plot >= n_found
+        collect(1:n_found)
+    elseif select === :earliest        # shortest travel times
+        sortperm([e[2] for e in eigs])[1:n_plot]
+    elseif select === :strongest       # largest amplitude
+        amps = [(a = ray_amplitude(env, x0, e[1], e[3]); isfinite(a) ? a : 0.0) for e in eigs]
+        sortperm(amps; rev = true)[1:n_plot]
+    elseif select === :spread          # direct ray first, then evenly spaced up to the most-bounced
+        order = sortperm([e[2] for e in eigs])                    # arrival-time order (direct path first)
+        pick  = unique(round.(Int, range(1, n_found, length = n_plot)))
+        order[pick]
+    else
+        error("select must be :earliest, :strongest, or :spread")
+    end
+    sort!(sel; by = i -> eigs[i][2])   # draw/color in order of arrival time
+
+    p = plot(xlabel = "Range [m]", ylabel = "Depth [m]", yflip = true,
+             title = "Eigenrays (showing $(length(sel)) of $n_found)",
+             framestyle = :box, legend = :outerright,
+             right_margin = 4Plots.mm)
+
+    for (k, i) in enumerate(sel)
+        theta, t_arr, _ = eigs[i]
+        prob = ODEProblem(ray_rhs, launch(env, x0, theta, phi), (0.0, t_max), env)
+        sol  = solve(prob, Tsit5();
+                     callback = cb_path,
+                     saveat = range(0.0, t_arr, length = n_save),
+                     reltol = reltol, abstol = abstol)
+
+        plot!(p, sol[1, :], sol[3, :];
+              lw = 2, color = k)
+    end
+
+    isnothing(z_top) || hline!(p, [z_top]; color = :black, lw = 2, label = false)
+    isnothing(z_bot) || hline!(p, [z_bot]; color = :black, lw = 2, label = false)
+
+    scatter!(p, [0.0], [z_s]; marker = :star5, ms = 10, color = :red,
+             label = "Source")
+    scatter!(p, [r1], [z1]; marker = :diamond, ms = 8, color = :black,
+             label = "Receiver")
+
+    isnothing(savepath) || savefig(p, savepath)
+    return p, eigs
+end
+
+
 if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     r, z = make_grid((200, 100), (10.0, 1.0))
     res = compare_free_and_semibounded(r, z, 50.0, 2pi * 100.0, 1500.0)
@@ -292,7 +397,7 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     x0         = SVector(0.0, 0.0, 150.0)
     theta, phi = 0.05, 0.0
 
-    use_n2 = true
+    use_n2 = false
     model  = use_n2 ? N2LinearSoundSpeed(1480.0, 1.0) : LinearSoundSpeed(1480.0, 1.0)
     env_A  = Environment(model, domain)
 
@@ -302,13 +407,13 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
 
     u0      = launch(env_A, x0, theta, phi)
     tspan   = (0.0, 0.7)
-    dt_save = 1e-2
+    dt_save = 1e-3
 
     prob_A  = build_ray_problem(env_A, x0, theta, phi, tspan; cb = cb_func)
 
     sol    = solve(prob_A, Tsit5(); saveat = dt_save, reltol = 1e-10, abstol = 1e-12)
 
-    thetas = range(0.0, 0.1, length = 500)
+    thetas = range(0.0, 0.6, length = 20)
     phis   = [0.0]
 
     angle_pairs = vec(collect(Iterators.product(thetas, phis)))
@@ -346,40 +451,68 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     eik = [norm(u[4:6]) * sound_speed(model, SVector(u[1], u[2], u[3])) - 1 for u in sol.u]
     println("2. max | |p|c - 1 |: ", maximum(abs, eik))
 
+
     # ------ 4. Plot Single Ray (p1) and Ensemble Ray Fan (p2) ------
-    A = [dot(u[4:6], cross(u[7:9], u[10:12])) for u in sol.u]
+    # Intensity relative to free-space spreading, in dB (floored so caustics/zeros stay finite)
+    to_dB(ratio) = 10 .* log10.(max.(ratio, 1e-6))
+
+    A      = [dot(u[4:6], cross(u[7:9], u[10:12])) for u in sol.u]
     A_free = @. c_src * sol.t^2 * cos(theta)
     ratio  = abs.(A[2:end]) ./ A_free[2:end]
+    dB_1   = to_dB(ratio)
+
+    # Precompute ensemble intensities so all rays (and p1) share one color scale
+    ens_x  = Vector{Vector{Float64}}()
+    ens_z  = Vector{Vector{Float64}}()
+    ens_dB = Vector{Vector{Float64}}()
+    for (idx, sol_i) in enumerate(ens_sol.u)
+        th, _    = angle_pairs[idx]
+        A_i      = [dot(u[4:6], cross(u[7:9], u[10:12])) for u in sol_i.u]
+        A_free_i = @. c_src * sol_i.t^2 * cos(th)
+        min_len  = min(length(A_i) - 1, length(A_free_i) - 1)
+        ratio_i  = abs.(A_i[2:end]) ./ A_free_i[2:end]
+
+        push!(ens_x,  collect(sol_i[1, 2:min_len+1]))
+        push!(ens_z,  collect(sol_i[3, 2:min_len+1]))
+        push!(ens_dB, to_dB(ratio_i[1:min_len]))
+    end
+
+    all_dB = vcat(dB_1, reduce(vcat, ens_dB))
+    clims_dB = (minimum(all_dB), maximum(all_dB))
+
+    cb_label = "Intensity [dB rel. free space]"
 
     p1 = plot(sol[1, 2:end], sol[3, 2:end];
-            line_z = 10 .* log10.(ratio), lw = 3, yflip = true,
+            line_z = dB_1, lw = 3, yflip = true,
+            clims = clims_dB, color = :viridis,
+            colorbar = true,
+            colorbar_title = "\n" * cb_label,      
+            colorbar_titlefontsize = 10,
+            colorbar_tickfontsize = 9,
             xlabel = "x (m)", ylabel = "depth (m)",
-            colorbar_title = "dB re free space", title = "Single Ray", legend = false, dpi=600)
+            title = "Single Ray", legend = false, dpi = 600,
+            right_margin = 14Plots.mm)
     hline!(p1, [H], color = :black, lw = 2)
-    savefig("ray.png")
+    savefig(p1, "ray.pdf")
 
     p1b = plot_dt_vs_x(prob_A; savepath = "dt_vs_x.png")
     display(p1b)
 
-    p2 = plot(xlabel = "x (m)", ylabel = "depth (m)",
-            colorbar_title = "dB re free space", yflip = true,
-            legend = false, title = "Ensemble Ray Fan ($n_rays rays)", dpi=600)
+    p2 = plot(xlabel = "x (m)", ylabel = "depth (m)", yflip = true,
+            legend = false, title = "Ensemble Ray Fan ($n_rays rays)", dpi = 600,
+            clims = clims_dB, colorbar = true,
+            colorbar_title = "\n" * cb_label,
+            colorbar_titlefontsize = 10,
+            colorbar_tickfontsize = 9,
+            right_margin = 14Plots.mm)
 
-    for (idx, sol_i) in enumerate(ens_sol.u)
-        th, _ = angle_pairs[idx]
-        A_i = [dot(u[4:6], cross(u[7:9], u[10:12])) for u in sol_i.u]
-        A_free_i = @. c_src * sol_i.t^2 * cos(th)
-
-        # Ensure lengths match before plotting
-        min_len = min(length(A_i) - 1, length(A_free_i) - 1)
-
-        ratio_i = abs.(A_i[2:end]) ./ A_free_i[2:end]
-
-        plot!(p2, sol_i[1, 2:min_len+1], sol_i[3, 2:min_len+1];
-            line_z = 10 .* log10.(ratio_i[1:min_len]), lw = 1.5)
+    for i in eachindex(ens_x)
+        plot!(p2, ens_x[i], ens_z[i];
+            line_z = ens_dB[i], lw = 1.5,
+            clims = clims_dB, color = :viridis)
     end
     hline!(p2, [H], color = :black, lw = 2)
-    savefig("rays.png")
+    savefig(p2, "rays.pdf")
     display(plot(p1, p2, layout = (2, 1), size = (800, 700)))
 
     println("3. tolerance sweep (t = $t_check s)")
@@ -426,4 +559,10 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     prob_err = build_ray_problem(env_A, x0, theta, phi, tspan; reflections = false)
     p5 = plot_err_vs_time(prob_err; savepath = "err_vs_time.png")
     display(p5)
+
+    p6, eigs = plot_eigenrays(env_A, 150.0, 1500.0, 50.0;
+                          z_top = 0.0, z_bot = H,
+                          n_plot = 3, select = :spread,
+                          savepath = "eigenrays.pdf")
+    display(p6)
 end
