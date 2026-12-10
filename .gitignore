@@ -33,3 +33,6 @@ JuliaLocalPreferences.toml
 
 *.png
 *.svg
+*.pdf
+*.jls
+*.md
