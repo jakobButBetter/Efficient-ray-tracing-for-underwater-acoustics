@@ -1278,6 +1278,13 @@ end
 # -------------------------------------------------------------------------
 # Plotting functions
 # -------------------------------------------------------------------------
+# High-contrast blue-anchored complementary palette (deep navy + vibrant amber + emerald-teal + coral)
+const PAL_BLUE  = colorant"#1B4F72"
+const PAL_AMBER = colorant"#E67E22"
+const PAL_TEAL  = colorant"#16A085"
+const PAL_CORAL = colorant"#D94F3D"
+const PAL_GRAY  = colorant"#5D6D7E"
+
 function plot_strong_scaling(
     s;
     title::String = "Waveguide Eigenray Strong Scaling (8 cores / 16 threads)",
@@ -1285,13 +1292,13 @@ function plot_strong_scaling(
 )
     p = plot(
         s.thread_counts, s.speedup;
-        marker = :circle, lw = 2, label = "Measured speedup",
+        marker = :circle, lw = 2, color = PAL_BLUE, label = "Measured speedup",
         xlabel = "Threads", ylabel = "Speedup (T₁ / Tₚ)",
         title = title,
         xticks = s.thread_counts, legend = :topleft, framestyle = :box,
     )
-    plot!(p, s.thread_counts, Float64.(s.thread_counts); ls = :dash, color = :gray, label = "Ideal linear")
-    vline!(p, [8]; ls = :dot, color = :red, label = "8 physical cores")
+    plot!(p, s.thread_counts, Float64.(s.thread_counts); ls = :dash, color = PAL_GRAY, label = "Ideal linear")
+    vline!(p, [8]; ls = :dot, lw = 1.8, color = PAL_CORAL, label = "8 physical cores")
     savefig(p, savepath)
     return p
 end
@@ -1307,27 +1314,27 @@ function plot_weak_scaling(
 
     p1 = plot(
         w.thread_counts, w.t_meds;
-        marker = :circle, lw = 2, label = "Measured runtime",
+        marker = :circle, lw = 2, color = PAL_BLUE, label = "Measured runtime",
         xlabel = xlab,
         ylabel = "Runtime [s]",
         title = "(a) Runtime vs. Threads",
         xticks = w.thread_counts, ylims = (0, max(maximum(w.t_meds), w.t_meds[1]) * 1.15),
         legend = :topleft, framestyle = :box,
     )
-    hline!(p1, [w.t_meds[1]]; ls = :dash, color = :gray, label = "Ideal constant (T₁)")
-    vline!(p1, [8]; ls = :dot, color = :red, label = "8 physical cores")
+    hline!(p1, [w.t_meds[1]]; ls = :dash, color = PAL_GRAY, label = "Ideal constant (T₁)")
+    vline!(p1, [8]; ls = :dot, lw = 1.8, color = PAL_CORAL, label = "8 physical cores")
 
     p2 = plot(
         w.thread_counts, w.efficiency;
-        marker = :square, lw = 2, label = "Efficiency (T₁ / Tₚ)",
+        marker = :square, lw = 2, color = PAL_TEAL, label = "Efficiency (T₁ / Tₚ)",
         xlabel = xlab,
         ylabel = "Weak-Scaling Efficiency",
         title = "(b) Efficiency vs. Threads",
         xticks = w.thread_counts, ylims = (0, 1.15),
         legend = :topright, framestyle = :box,
     )
-    hline!(p2, [1.0]; ls = :dash, color = :gray, label = "Ideal (1.0)")
-    vline!(p2, [8]; ls = :dot, color = :red, label = "8 physical cores")
+    hline!(p2, [1.0]; ls = :dash, color = PAL_GRAY, label = "Ideal (1.0)")
+    vline!(p2, [8]; ls = :dot, lw = 1.8, color = PAL_CORAL, label = "8 physical cores")
 
     p = plot(p1, p2; layout = (1, 2), size = (1000, 420), plot_title = title, margin = 4Plots.mm)
     savefig(p, savepath)
@@ -1344,7 +1351,7 @@ function plot_grid_scaling(
     p = plot(
         g_cpu.Ns, g_cpu.t_meds;
         xscale = :log10, yscale = :log10,
-        marker = :circle, lw = 2,
+        marker = :circle, lw = 2, color = PAL_BLUE,
         label = "CPU ($(g_cpu.nthreads) threads, α=$(round(g_cpu.alpha; digits=2)))",
         xlabel = "Total grid points N = nr × nz",
         ylabel = "Runtime [s]",
@@ -1354,14 +1361,14 @@ function plot_grid_scaling(
     if !isnothing(gpu_f64)
         plot!(
             p, gpu_f64.Ns, gpu_f64.t_meds;
-            marker = :square, lw = 2,
+            marker = :square, lw = 2, color = PAL_AMBER,
             label = "GPU Float64 (α=$(round(gpu_f64.alpha; digits=2)))",
         )
     end
     if !isnothing(gpu_f32)
         plot!(
             p, gpu_f32.Ns, gpu_f32.t_meds;
-            marker = :diamond, lw = 2,
+            marker = :diamond, lw = 2, color = PAL_TEAL,
             label = "GPU Float32 (α=$(round(gpu_f32.alpha; digits=2)))",
         )
     end
@@ -1369,8 +1376,10 @@ function plot_grid_scaling(
     return p
 end
 
-function plot_cpu_profile(cp; savepath::String = "cpu_profile.pdf")
-    # (a) Stage time breakdown (%) for Waveguide vs Free Space
+function plot_cpu_profile(cp; prefix::String = "cpu_profile")
+    sz = (700, 460)
+
+    # 1. Stage time breakdown (%) for Waveguide vs Free Space
     wg   = cp.wg_stages
     fr   = cp.free_stages
     wg_t = [wg.t_setup, wg.t_fan, wg.t_brent, wg.t_dyn]
@@ -1382,21 +1391,23 @@ function plot_cpu_profile(cp; savepath::String = "cpu_profile.pdf")
 
     p1 = bar(
         x_pos .- 0.18, wg_p;
-        bar_width = 0.34, color = :steelblue,
+        bar_width = 0.34, color = PAL_BLUE,
         label = @sprintf("Waveguide (%.2fs)", sum(wg_t)),
         xticks = (x_pos, stage_labels),
         ylabel = "Share of CPU Time [%]",
         ylims = (0, max(maximum(wg_p), maximum(fr_p)) * 1.22),
-        title = "(a) CPU Stage Breakdown (1 thread)",
+        title = "CPU Stage Breakdown (1 thread)",
         legend = :topright, framestyle = :box,
+        size = sz, margin = 5Plots.mm,
     )
     bar!(
         p1, x_pos .+ 0.18, fr_p;
-        bar_width = 0.34, color = :darkorange,
+        bar_width = 0.34, color = PAL_AMBER,
         label = @sprintf("Free Space (%.2fs)", sum(fr_t)),
     )
+    savefig(p1, "$(prefix)_stages.pdf")
 
-    # (b) Sampling profile (Profile.@profile, active compute samples only)
+    # 2. Sampling profile (Profile.@profile, active compute samples only)
     s     = cp.sampling
     ord   = sortperm(s.pcts; rev = true)
     short_cat = Dict(
@@ -1415,68 +1426,71 @@ function plot_cpu_profile(cp; savepath::String = "cpu_profile.pdf")
         xticks = (1:length(cats), cats),
         ylabel = "Active CPU Time [%]",
         ylims = (0, ymax_b),
-        color = :teal, legend = false,
-        title = "(b) Function Sampling Profile ($(s.total_samples) active samples)",
+        color = PAL_BLUE, legend = false,
+        title = "CPU Function Sampling Profile ($(s.total_samples) active samples)",
         framestyle = :box,
         tickfontsize = 8,
+        size = sz, margin = 5Plots.mm,
     )
     for (idx, val) in enumerate(pcts)
         annotate!(p2, idx, val + ymax_b * 0.03,
                   text(@sprintf("%.1f%%", val), 8, :center))
     end
+    savefig(p2, "$(prefix)_sampling.pdf")
 
-    # (c) Per-range column runtime (exposes O(r^2) load imbalance)
+    # 3. Per-range column runtime (exposes O(r^2) load imbalance)
     r_v = wg.r_vals
     c_t = wg.col_times .* 1e3  # ms
     r2_scale = sum(c_t .* (r_v .^ 2)) / max(sum(r_v .^ 4), 1e-12)
     p3 = plot(
         r_v, c_t;
-        lw = 2, marker = :circle, ms = 2.5, color = :crimson,
+        lw = 2, marker = :circle, ms = 2.5, color = PAL_BLUE,
         label = "Measured column time",
         xlabel = "Receiver Range r [m]",
         ylabel = "Column Runtime [ms]",
-        title = "(c) Work Skew Across Range Columns (Waveguide)",
+        title = "CPU Work Skew Across Range Columns (Waveguide)",
         legend = :topleft, framestyle = :box,
+        size = sz, margin = 5Plots.mm,
     )
-    plot!(p3, r_v, r2_scale .* (r_v .^ 2); ls = :dash, lw = 1.6, color = :gray40, label = "O(r²) trend")
+    plot!(p3, r_v, r2_scale .* (r_v .^ 2); ls = :dash, lw = 1.8, color = PAL_AMBER, label = "O(r²) trend")
+    savefig(p3, "$(prefix)_load_skew.pdf")
 
-    # (d) GC overhead (%) and heap allocation rate (GB/s) vs threads
+    # 4. GC overhead (%) and heap allocation rate (GB/s) vs threads
     ths = cp.gc_threads
     p4 = plot(
         ths, cp.alloc_gbs;
-        marker = :circle, lw = 2, color = :purple,
+        marker = :circle, lw = 2, color = PAL_BLUE,
         label = "Alloc rate [GB/s]",
         xlabel = "CPU Threads",
         ylabel = "Heap Alloc Rate [GB/s]",
         xticks = ths,
         ylims = (0, max(maximum(cp.alloc_gbs) * 1.25, 0.5)),
-        title = "(d) Memory Alloc Rate & GC Time vs. Threads",
+        title = "CPU Heap Allocation Rate & GC Time vs. Threads",
         legend = :topleft, framestyle = :box,
+        size = sz, margin = 5Plots.mm, right_margin = 12Plots.mm,
     )
     p4_r = twinx(p4)
     plot!(
         p4_r, ths, cp.gc_pcts;
-        marker = :square, lw = 2, ls = :dash, color = :darkorange,
+        marker = :square, lw = 2, ls = :dash, color = PAL_AMBER,
         label = "GC time [%]",
         ylabel = "Stop-the-World GC [%]",
         ylims = (0, max(maximum(cp.gc_pcts) * 1.35, 10.0)),
         legend = :topright,
     )
+    savefig(p4, "$(prefix)_gc_alloc.pdf")
 
-    p = plot(p1, p2, p3, p4; layout = (2, 2), size = (1250, 840),
-             plot_title = "CPU Ray-Tracing Performance & Bottleneck Profile",
-             margin = 5Plots.mm, right_margin = 10Plots.mm)
-    savefig(p, savepath)
-    return p
+    return (p1, p2, p3, p4)
 end
 
-function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
+function plot_gpu_profile(gp; prefix::String = "gpu_profile")
     hw  = gp.hw
     w64 = gp.wg_f64
     w32 = gp.wg_f32
     f64 = gp.free_f64
+    sz  = (700, 460)
 
-    # (a) Per-stage GPU time breakdown (%) across Waveguide F64, Waveguide F32, Free F64
+    # 1. Per-stage GPU time breakdown (%) across Waveguide F64, Waveguide F32, Free F64
     short_stages = ["Fan", "Bracket", "Brent", "Dynamic", "Memcpy/Fill"]
     p_w64 = 100.0 .* w64.times_ms ./ max(w64.total_ms, 1e-12)
     p_w32 = 100.0 .* w32.times_ms ./ max(w32.total_ms, 1e-12)
@@ -1485,23 +1499,25 @@ function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
 
     p1 = bar(
         x_s .- 0.26, p_w64;
-        bar_width = 0.24, color = :steelblue,
+        bar_width = 0.24, color = PAL_BLUE,
         label = @sprintf("WG F64 (%.1f ms)", w64.total_ms),
         xticks = (x_s, short_stages),
         ylabel = "Share of GPU Time [%]",
         ylims = (0, 112),
-        title = "(a) GPU Kernel & Transfer Breakdown",
+        title = "GPU Kernel & Transfer Breakdown ($(hw.dev_name))",
         legend = :topleft, framestyle = :box,
+        size = sz, margin = 5Plots.mm,
     )
-    bar!(p1, x_s,        p_w32; bar_width = 0.24, color = :darkorange,
+    bar!(p1, x_s,        p_w32; bar_width = 0.24, color = PAL_AMBER,
          label = @sprintf("WG F32 (%.1f ms)", w32.total_ms))
-    bar!(p1, x_s .+ 0.26, p_f64; bar_width = 0.24, color = :seagreen,
+    bar!(p1, x_s .+ 0.26, p_f64; bar_width = 0.24, color = PAL_TEAL,
          label = @sprintf("Free F64 (%.1f ms)", f64.total_ms))
+    savefig(p1, "$(prefix)_breakdown.pdf")
 
-    # (b) Compute-bound vs Memory-bound empirical test: F64 -> F32 speedup per kernel
+    # 2. Compute-bound vs Memory-bound empirical test: F64 -> F32 speedup per kernel
     k_short  = ["fan", "bracket", "brent", "eigenray\npressure"]
     speedups = [w64.times_ms[i] / max(w32.times_ms[i], 1e-6) for i in 1:4]
-    colors_b = [sp <= 2.5 ? :steelblue : :crimson for sp in speedups]
+    colors_b = [sp <= 2.5 ? PAL_AMBER : PAL_BLUE for sp in speedups]
     ymax_sp  = max(maximum(speedups) * 1.28, 6.0)
 
     p2 = bar(
@@ -1510,8 +1526,9 @@ function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
         xticks = (1:4, k_short),
         ylabel = "F64 / F32 Kernel Speedup [×]",
         ylims = (0, ymax_sp),
-        title = "(b) Compute vs. Memory Bound (F64 → F32 Speedup)",
+        title = "GPU Compute vs. Memory Bound (F64 → F32 Speedup)",
         framestyle = :box,
+        size = sz, margin = 5Plots.mm,
     )
     hline!(p2, [2.0]; ls = :dash, lw = 1.6, color = :black)
     annotate!(p2, 2.0, ymax_sp * 0.24,
@@ -1519,10 +1536,11 @@ function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
     for (i, sp) in enumerate(speedups)
         tag = sp <= 2.5 ? "Mem-bound" : "Compute-bound"
         annotate!(p2, i, sp + ymax_sp * 0.06,
-                  text(@sprintf("%.1f×\n(%s)", sp, tag), 7, :center))
+                  text(@sprintf("%.1f×\n(%s)", sp, tag), 8, :center))
     end
+    savefig(p2, "$(prefix)_f64_vs_f32.pdf")
 
-    # (c) GPU Roofline Model (Waveguide Float64)
+    # 3. GPU Roofline Model (Waveguide Float64 vs Float32)
     ai_grid   = 10.0 .^ range(-2.0, 4.0; length = 300)
     roof_fp64 = min.(hw.peak_bw_gbs .* ai_grid, hw.peak_fp64_gflops)
     roof_fp32 = min.(hw.peak_bw_gbs .* ai_grid, hw.peak_fp32_gflops)
@@ -1537,9 +1555,10 @@ function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
         ylabel = "Performance [GFLOP/s]",
         xlims = (1e-2, 1e4),
         ylims = (1e-1, hw.peak_fp32_gflops * 3.0),
-        title = "(c) GPU Roofline (BW=$(round(hw.peak_bw_gbs; digits=0)) GB/s)",
+        title = "GPU Roofline: F64 (filled) vs F32 (open) — BW=$(round(hw.peak_bw_gbs; digits=0)) GB/s",
         legend = :topleft, framestyle = :box,
-        legendfontsize = 7,
+        legendfontsize = 8,
+        size = sz, margin = 5Plots.mm,
     )
     plot!(p3, ai_grid, roof_fp64; lw = 2.4, color = :black,
           label = @sprintf("FP64 Roof (%.0f GFLOP/s)", hw.peak_fp64_gflops))
@@ -1547,48 +1566,57 @@ function plot_gpu_profile(gp; savepath::String = "gpu_profile.pdf")
            label = @sprintf("FP64 ridge (%.2f F/B)", ridge64))
 
     markers = [:circle, :diamond, :square, :utriangle]
-    kcolors = [:seagreen, :steelblue, :darkorange, :crimson]
+    kcolors = [PAL_TEAL, PAL_BLUE, PAL_AMBER, PAL_CORAL]
     klabels = ["fan", "bracket", "brent", "dyn"]
-    y_mults = [0.45, 0.45, 0.45, 2.2]
+    y_mults_64 = [0.42, 0.42, 0.42, 0.42]
+    y_mults_32 = [2.2,  2.2,  2.2,  2.2]
     for i in 1:4
-        ai_i = clamp(w64.ai[i], 1.5e-2, 7e3)
-        gf_i = clamp(w64.gflops[i], 1.5e-1, hw.peak_fp64_gflops * 1.1)
-        scatter!(p3, [ai_i], [gf_i]; marker = markers[i], ms = 7, color = kcolors[i], label = false)
-        annotate!(p3, ai_i, gf_i * y_mults[i], text(klabels[i], 8, :center, kcolors[i]))
-    end
+        ai64 = clamp(w64.ai[i], 1.5e-2, 7e3)
+        gf64 = clamp(w64.gflops[i], 1.5e-1, hw.peak_fp64_gflops * 1.1)
+        ai32 = clamp(w32.ai[i], 1.5e-2, 7e3)
+        gf32 = clamp(w32.gflops[i], 1.5e-1, hw.peak_fp32_gflops * 1.1)
 
-    # (d) Registers per thread & theoretical occupancy (Waveguide Float64)
+        plot!(p3, [ai64, ai32], [gf64, gf32]; ls = :dot, lw = 1.2, color = kcolors[i], label = false)
+        scatter!(p3, [ai64], [gf64]; marker = markers[i], ms = 7, color = kcolors[i],
+                 markerstrokecolor = :black, markerstrokewidth = 0.8, label = false)
+        scatter!(p3, [ai32], [gf32]; marker = markers[i], ms = 7, color = :white,
+                 markerstrokecolor = kcolors[i], markerstrokewidth = 1.8, label = false)
+
+        annotate!(p3, ai64, gf64 * y_mults_64[i], text("$(klabels[i]) (64)", 8, :center, kcolors[i]))
+        annotate!(p3, ai32, gf32 * y_mults_32[i], text("$(klabels[i]) (32)", 8, :center, kcolors[i]))
+    end
+    savefig(p3, "$(prefix)_roofline.pdf")
+
+    # 4. Registers per thread & theoretical occupancy (Waveguide Float64)
     ymax_r = max(maximum(w64.registers) * 1.28, 64.0)
     p4 = bar(
         (1:4) .- 0.18, Float64.(w64.registers);
-        bar_width = 0.34, color = :slateblue,
+        bar_width = 0.34, color = PAL_BLUE,
         label = "Registers / thread",
         xticks = (1:4, k_short),
         ylabel = "Registers / Thread",
         ylims = (0, ymax_r),
-        title = "(d) Register Pressure & Occupancy (WG F64)",
+        title = "GPU Register Pressure & Occupancy (Waveguide F64)",
         legend = :topleft, framestyle = :box,
+        size = sz, margin = 5Plots.mm, right_margin = 12Plots.mm,
     )
     for i in 1:4
         spill_str = w64.local_mem_bytes[i] > 0 ? "\n($(w64.local_mem_bytes[i])B spill)" : ""
         annotate!(p4, i - 0.18, w64.registers[i] + ymax_r * 0.05,
-                  text("$(w64.registers[i])$spill_str", 7, :center))
+                  text("$(w64.registers[i])$spill_str", 8, :center))
     end
     p4_r = twinx(p4)
     bar!(
         p4_r, (1:4) .+ 0.18, w64.occupancy_pct;
-        bar_width = 0.34, color = :goldenrod,
+        bar_width = 0.34, color = PAL_AMBER,
         label = "Occupancy [%]",
         ylabel = "Theoretical Occupancy [%]",
         ylims = (0, 118.0),
         legend = :topright,
     )
+    savefig(p4, "$(prefix)_occupancy.pdf")
 
-    p = plot(p1, p2, p3, p4; layout = (2, 2), size = (1250, 840),
-             plot_title = "GPU Ray-Tracing Profile ($(hw.dev_name), CC $(hw.cc))",
-             margin = 5Plots.mm, right_margin = 10Plots.mm)
-    savefig(p, savepath)
-    return p
+    return (p1, p2, p3, p4)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__()
@@ -1699,11 +1727,13 @@ if abspath(PROGRAM_FILE) == @__FILE__()
         display(p_fan_weak)
     end
     if (show_all || flags.recompute_profile) && !isnothing(cpu_profile)
-        p_cpu_prof = plot_cpu_profile(cpu_profile; savepath = "cpu_profile.pdf")
-        display(p_cpu_prof)
+        for p in plot_cpu_profile(cpu_profile; prefix = "cpu_profile")
+            display(p)
+        end
     end
     if (show_all || flags.recompute_profile) && !isnothing(gpu_profile)
-        p_gpu_prof = plot_gpu_profile(gpu_profile; savepath = "gpu_profile.pdf")
-        display(p_gpu_prof)
+        for p in plot_gpu_profile(gpu_profile; prefix = "gpu_profile")
+            display(p)
+        end
     end
 end

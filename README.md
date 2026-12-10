@@ -332,7 +332,7 @@ julia -t 16 benchmark.jl --recompute-free         # Free-Space CPU strong + CPU/
 julia -t 16 benchmark.jl --recompute-free-strong  # Free-Space CPU strong scaling only
 julia -t 16 benchmark.jl --recompute-weak         # CPU weak scaling (Waveguide, Lloyd, Free Space)
 julia -t 16 benchmark.jl --recompute-fan          # Single-source massive ray-fan strong & weak scaling
-julia -t 16 benchmark.jl --recompute-profile      # CPU & GPU profiling dashboards (cpu_profile.pdf, gpu_profile.pdf)
+julia -t 16 benchmark.jl --recompute-profile      # CPU & GPU profiling graphs (cpu_profile_*.pdf, gpu_profile_*.pdf)
 julia -t 16 benchmark.jl --recompute              # Recompute everything from scratch
 ```
 
