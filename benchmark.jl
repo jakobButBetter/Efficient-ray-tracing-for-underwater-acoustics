@@ -1,6 +1,7 @@
 @isdefined(RayTracing) || include("ray_tracing.jl")
 using .RayTracing
 using StaticArrays
+using LinearAlgebra
 using DifferentialEquations
 using Roots
 using Profile
@@ -304,7 +305,8 @@ end
 
 using Plots
 using CUDA
-@isdefined(RayTracingGPU) || include("ray_tracing_gpu.jl")
+@isdefined(RayTracingGPU)       || include("ray_tracing_gpu.jl")
+@isdefined(RayTracingDiffEqGPU) || include("ray_tracing_diffeqGPU.jl")
 
 function make_waveguide_env_gpu(H::Real = 100.0; T::Type{<:AbstractFloat} = Float64)
     ssp  = RayTracingGPU.LinearSoundSpeed(T(1500.0), zero(T))
@@ -1095,6 +1097,189 @@ function compute_gpu_profile(; nr::Int = 100, nz::Int = 50, n_theta::Int = 801)
     return (; hw, wg_f64, wg_f32, free_f64)
 end
 
+# -------------------------------------------------------------------------
+# Free-Space Ray-Fan Scaling: CPU vs. Custom GPU (RayTracingGPU) vs. DiffEqGPU
+# (Pure ray tracing, no callbacks, no eigenrays)
+# -------------------------------------------------------------------------
+function _trace_free_rays_cpu(
+    n_rays::Int;
+    z_s::Float64 = 50.0,
+    phi::Float64 = 0.0,
+    theta_max::Float64 = deg2rad(50.0),
+    t_max::Float64 = 1.5,
+    g::Float64 = 0.05,
+    reltol::Float64 = 1e-10,
+    abstol::Float64 = 1e-12,
+)
+    env    = Environment(LinearSoundSpeed(1500.0, g), Domain())
+    x0     = SVector(0.0, 0.0, z_s)
+    thetas = range(-theta_max, theta_max; length = n_rays)
+    out    = Vector{SVector{18, Float64}}(undef, n_rays)
+
+    nt = Threads.maxthreadid()
+    prob_base = ODEProblem(ray_rhs, RayTracing.launch(env, x0, 0.0, phi), (0.0, t_max), env)
+    integs = [
+        init(prob_base, Tsit5(); save_everystep = false, save_start = false, reltol = reltol, abstol = abstol)
+        for _ in 1:nt
+    ]
+
+    Threads.@threads :static for i in 1:n_rays
+        integ = integs[Threads.threadid()]
+        reinit!(integ, RayTracing.launch(env, x0, Float64(thetas[i]), phi); t0 = 0.0, tf = t_max)
+        solve!(integ)
+        u = integ.u
+        @inbounds out[i] = SVector{18, Float64}(
+            u[1], u[2], u[3], u[4], u[5], u[6],
+            u[7], u[8], u[9], u[10], u[11], u[12],
+            u[13], u[14], u[15], u[16], u[17], u[18],
+        )
+    end
+    return out
+end
+
+function _free_rays_custom_gpu_kernel!(
+    out::CuDeviceVector{SVector{18, T}},
+    env::RayTracingGPU.Environment{S, RayTracingGPU.FreeSpace},
+    x0::SVector{3, T},
+    theta0::T, dtheta::T, phi::T,
+    t_max::T, reltol::T, abstol::T, n_rays::Int32,
+) where {S, T <: AbstractFloat}
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if idx <= n_rays
+        th = theta0 + T(idx - Int32(1)) * dtheta
+        u  = RayTracingGPU.launch_dynamic(env, x0, th, phi)
+        k1 = RayTracingGPU.ray_rhs(u, env)
+        t  = zero(T)
+        h  = min(t_max, T(0.01))
+        h_min  = T(1e-9)
+        dt_max = min(t_max, T(0.1))
+
+        for _ in 1:100000
+            t >= t_max && break
+            h = min(h, t_max - t, dt_max)
+            u_next, err_vec, k7 = RayTracingGPU.dp5_step(u, k1, env, h)
+            err = RayTracingGPU.scaled_err(u, u_next, err_vec, reltol, abstol)
+            if err > one(T) && h > h_min
+                h = max(h_min, h * max(T(0.2), T(0.9) * RayTracingGPU._step_fac(err)))
+                continue
+            end
+            t  += h
+            u   = u_next
+            k1  = k7
+            fac = err == zero(T) ? T(2.0) : clamp(T(0.9) * RayTracingGPU._step_fac(err), T(0.2), T(2.5))
+            h   = clamp(h * fac, h_min, dt_max)
+        end
+        @inbounds out[idx] = u
+    end
+    return nothing
+end
+
+function _trace_free_rays_custom_gpu(
+    n_rays::Int;
+    T::Type{<:AbstractFloat} = Float64,
+    z_s::Real = 50.0,
+    phi::Real = 0.0,
+    theta_max::Real = deg2rad(50.0),
+    t_max::Real = 1.5,
+    g::Real = 0.05,
+    reltol::Real = T === Float32 ? 1e-6 : 1e-10,
+    abstol::Real = T === Float32 ? 1e-7 : 1e-12,
+)
+    env    = RayTracingGPU.Environment(RayTracingGPU.LinearSoundSpeed{T}(T(1500.0), T(g)), RayTracingGPU.FreeSpace())
+    x0     = SVector{3, T}(zero(T), zero(T), T(z_s))
+    th_max = T(theta_max)
+    theta0 = -th_max
+    dtheta = n_rays > 1 ? (T(2) * th_max) / T(n_rays - 1) : zero(T)
+    out_d  = CuVector{SVector{18, T}}(undef, n_rays)
+    tb     = 128
+    @cuda threads=tb blocks=cld(n_rays, tb) _free_rays_custom_gpu_kernel!(
+        out_d, env, x0, theta0, dtheta, T(phi), T(t_max), T(reltol), T(abstol), Int32(n_rays),
+    )
+    out = Array(out_d)
+    CUDA.unsafe_free!(out_d)
+    return out
+end
+
+function compute_diffeqgpu_ray_scaling(;
+    cpu_counts = [1_000, 5_000, 20_000, 50_000],
+    gpu_counts = [1_000, 5_000, 20_000, 50_000, 200_000, 500_000],
+    g::Float64 = 0.05,
+    t_max::Float64 = 1.5,
+    theta_max::Float64 = deg2rad(50.0),
+    reps::Int = 3,
+)
+    nthreads = Threads.nthreads()
+    dev_name = CUDA.name(CUDA.device())
+    heap_mb  = CUDA.limit(CUDA.LIMIT_MALLOC_HEAP_SIZE) ÷ (1024 * 1024)
+    println("\n=== Free-Space Ray-Fan Scaling: CPU ($nthreads threads) vs. Custom GPU vs. DiffEqGPU ($dev_name, g=$g, CUDA heap=$(heap_mb) MB) ===")
+
+    ssp_d64 = RayTracingDiffEqGPU.LinearSoundSpeed{Float64}(1500.0, g)
+    ssp_d32 = RayTracingDiffEqGPU.LinearSoundSpeed{Float32}(1500f0, Float32(g))
+
+    # Warmup all implementations & verify numerical agreement on 1,000 rays
+    u_cpu = _trace_free_rays_cpu(1_000; g = g, t_max = t_max, theta_max = theta_max)
+    u_gpu = CUDA.@sync _trace_free_rays_custom_gpu(1_000; T = Float64, g = g, t_max = t_max, theta_max = theta_max)
+    u_deq = CUDA.@sync RayTracingDiffEqGPU.trace_free_space_rays_diffeqgpu(1_000, ssp_d64; T = Float64, t_max = t_max, theta_max = theta_max)
+    CUDA.@sync _trace_free_rays_custom_gpu(1_000; T = Float32, g = g, t_max = t_max, theta_max = theta_max)
+    CUDA.@sync RayTracingDiffEqGPU.trace_free_space_rays_diffeqgpu(1_000, ssp_d32; T = Float32, t_max = t_max, theta_max = theta_max)
+
+    err_gpu_cpu = maximum(norm(SVector(u_gpu[i][1], u_gpu[i][2], u_gpu[i][3]) - SVector(u_cpu[i][1], u_cpu[i][2], u_cpu[i][3])) for i in eachindex(u_cpu))
+    err_deq_cpu = maximum(norm(SVector(u_deq[i][1], u_deq[i][2], u_deq[i][3]) - SVector(u_cpu[i][1], u_cpu[i][2], u_cpu[i][3])) for i in eachindex(u_cpu))
+    @printf("  Verification (N=1000, F64): max pos diff vs CPU = %.2e m (Custom GPU), %.2e m (DiffEqGPU)\n", err_gpu_cpu, err_deq_cpu)
+    flush(stdout)
+
+    # CPU scaling
+    t_cpu = Float64[]
+    println("  CPU ($nthreads threads, Float64):")
+    for N in cpu_counts
+        ts = Vector{Float64}(undef, reps)
+        for k in 1:reps
+            GC.gc()
+            t0 = time_ns()
+            _trace_free_rays_cpu(N; g = g, t_max = t_max, theta_max = theta_max)
+            ts[k] = (time_ns() - t0) * 1e-9
+        end
+        tm = median(ts)
+        push!(t_cpu, tm)
+        @printf("    N=%7d | median=%.4fs (%.2e rays/s)\n", N, tm, N / tm)
+        flush(stdout)
+    end
+
+    # Custom GPU & DiffEqGPU scaling (Float64 & Float32)
+    t_gpu_f64 = Float64[]
+    t_gpu_f32 = Float64[]
+    t_deq_f64 = Float64[]
+    t_deq_f32 = Float64[]
+    println("  Custom GPU vs. DiffEqGPU (Float64 & Float32):")
+    for N in gpu_counts
+        CUDA.reclaim()
+        ts_g64 = Vector{Float64}(undef, reps)
+        ts_g32 = Vector{Float64}(undef, reps)
+        ts_d64 = Vector{Float64}(undef, reps)
+        ts_d32 = Vector{Float64}(undef, reps)
+        for k in 1:reps
+            t0 = time_ns(); CUDA.@sync _trace_free_rays_custom_gpu(N; T = Float64, g = g, t_max = t_max, theta_max = theta_max); ts_g64[k] = (time_ns() - t0) * 1e-9
+            t0 = time_ns(); CUDA.@sync RayTracingDiffEqGPU.trace_free_space_rays_diffeqgpu(N, ssp_d64; T = Float64, t_max = t_max, theta_max = theta_max); ts_d64[k] = (time_ns() - t0) * 1e-9
+            t0 = time_ns(); CUDA.@sync _trace_free_rays_custom_gpu(N; T = Float32, g = g, t_max = t_max, theta_max = theta_max); ts_g32[k] = (time_ns() - t0) * 1e-9
+            t0 = time_ns(); CUDA.@sync RayTracingDiffEqGPU.trace_free_space_rays_diffeqgpu(N, ssp_d32; T = Float32, t_max = t_max, theta_max = theta_max); ts_d32[k] = (time_ns() - t0) * 1e-9
+        end
+        mg64, md64, mg32, md32 = median(ts_g64), median(ts_d64), median(ts_g32), median(ts_d32)
+        push!(t_gpu_f64, mg64); push!(t_deq_f64, md64)
+        push!(t_gpu_f32, mg32); push!(t_deq_f32, md32)
+        @printf("    N=%7d | F64: custom=%.4fs DiffEqGPU=%.4fs (%.2fx) | F32: custom=%.4fs DiffEqGPU=%.4fs (%.2fx)\n",
+                N, mg64, md64, md64 / mg64, mg32, md32, md32 / mg32)
+        flush(stdout)
+    end
+
+    return (;
+        nthreads, dev_name, heap_mb, g, t_max,
+        cpu_counts = collect(cpu_counts),
+        gpu_counts = collect(gpu_counts),
+        t_cpu, t_gpu_f64, t_gpu_f32, t_deq_f64, t_deq_f32,
+        err_gpu_cpu, err_deq_cpu,
+    )
+end
+
 function parse_recompute_flags(args)
     recompute             = false
     recompute_gpu         = false
@@ -1104,6 +1289,7 @@ function parse_recompute_flags(args)
     recompute_weak        = false
     recompute_fan         = false
     recompute_profile     = false
+    recompute_diffeqgpu   = false
 
     i = 1
     while i <= length(args)
@@ -1122,8 +1308,10 @@ function parse_recompute_flags(args)
             recompute_fan = true
         elseif arg == "--recompute-profile" || arg == "--recompute=profile"
             recompute_profile = true
+        elseif arg == "--recompute-diffeqgpu" || arg == "--recompute=diffeqgpu"
+            recompute_diffeqgpu = true
         elseif arg == "--recompute"
-            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "profile", "all")
+            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "profile", "diffeqgpu", "all")
                 target = args[i + 1]
                 i += 1
                 if target == "lloyd"
@@ -1140,6 +1328,8 @@ function parse_recompute_flags(args)
                     recompute_fan = true
                 elseif target == "profile"
                     recompute_profile = true
+                elseif target == "diffeqgpu"
+                    recompute_diffeqgpu = true
                 else
                     recompute = true
                 end
@@ -1149,7 +1339,7 @@ function parse_recompute_flags(args)
         end
         i += 1
     end
-    return (; recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong, recompute_weak, recompute_fan, recompute_profile)
+    return (; recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong, recompute_weak, recompute_fan, recompute_profile, recompute_diffeqgpu)
 end
 
 function load_or_compute(;
@@ -1162,33 +1352,35 @@ function load_or_compute(;
     recompute_weak::Bool = false,
     recompute_fan::Bool = false,
     recompute_profile::Bool = false,
+    recompute_diffeqgpu::Bool = false,
 )
     has_cache = isfile(cache_file)
     cached    = has_cache ? deserialize(cache_file) : (;)
     get_c(k)  = haskey(cached, k) ? getfield(cached, k) : nothing
 
-    if !recompute && !recompute_gpu && !recompute_lloyd && !recompute_free && !recompute_free_strong && !recompute_weak && !recompute_fan && !recompute_profile && has_cache
+    if !recompute && !recompute_gpu && !recompute_lloyd && !recompute_free && !recompute_free_strong && !recompute_weak && !recompute_fan && !recompute_profile && !recompute_diffeqgpu && has_cache
         println("Loading cached results from $cache_file")
         return cached
     end
 
-    if !recompute && (recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong || recompute_weak || recompute_fan || recompute_profile)
-        strong         = get_c(:strong)
-        scaling        = get_c(:scaling)
-        gpu_f64        = get_c(:gpu_f64)
-        gpu_f32        = get_c(:gpu_f32)
-        lloyd_strong   = get_c(:lloyd_strong)
-        free_strong    = get_c(:free_strong)
-        free_scaling   = get_c(:free_scaling)
-        free_gpu_f64   = get_c(:free_gpu_f64)
-        free_gpu_f32   = get_c(:free_gpu_f32)
-        waveguide_weak = get_c(:waveguide_weak)
-        lloyd_weak     = get_c(:lloyd_weak)
-        free_weak      = get_c(:free_weak)
-        fan_strong     = get_c(:fan_strong)
-        fan_weak       = get_c(:fan_weak)
-        cpu_profile    = get_c(:cpu_profile)
-        gpu_profile    = get_c(:gpu_profile)
+    if !recompute && (recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong || recompute_weak || recompute_fan || recompute_profile || recompute_diffeqgpu)
+        strong            = get_c(:strong)
+        scaling           = get_c(:scaling)
+        gpu_f64           = get_c(:gpu_f64)
+        gpu_f32           = get_c(:gpu_f32)
+        lloyd_strong      = get_c(:lloyd_strong)
+        free_strong       = get_c(:free_strong)
+        free_scaling      = get_c(:free_scaling)
+        free_gpu_f64      = get_c(:free_gpu_f64)
+        free_gpu_f32      = get_c(:free_gpu_f32)
+        waveguide_weak    = get_c(:waveguide_weak)
+        lloyd_weak        = get_c(:lloyd_weak)
+        free_weak         = get_c(:free_weak)
+        fan_strong        = get_c(:fan_strong)
+        fan_weak          = get_c(:fan_weak)
+        cpu_profile       = get_c(:cpu_profile)
+        gpu_profile       = get_c(:gpu_profile)
+        diffeqgpu_scaling = get_c(:diffeqgpu_scaling)
 
         if recompute_gpu
             println("Keeping cached CPU results; recomputing GPU benchmarks...")
@@ -1229,35 +1421,40 @@ function load_or_compute(;
             cpu_profile = compute_cpu_profile()
             gpu_profile = CUDA.functional() ? compute_gpu_profile() : nothing
         end
+        if recompute_diffeqgpu
+            println("Keeping existing cache; recomputing Free-Space Ray-Fan scaling (CPU vs. Custom GPU vs. DiffEqGPU)...")
+            diffeqgpu_scaling = CUDA.functional() ? compute_diffeqgpu_ray_scaling() : nothing
+        end
 
         results = (;
             strong, scaling, gpu_f64, gpu_f32, lloyd_strong,
             free_strong, free_scaling, free_gpu_f64, free_gpu_f32,
             waveguide_weak, lloyd_weak, free_weak,
             fan_strong, fan_weak,
-            cpu_profile, gpu_profile,
+            cpu_profile, gpu_profile, diffeqgpu_scaling,
         )
         serialize(cache_file, results)
         println("Updated $cache_file")
         return results
     end
 
-    strong         = compute_strong_scaling(; problem = "waveguide")
-    scaling        = compute_grid_scaling(; problem = "waveguide")
-    gpu_f64        = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float64) : nothing
-    gpu_f32        = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float32) : nothing
-    lloyd_strong   = compute_strong_scaling(; problem = "lloyd")
-    free_strong    = compute_strong_scaling(; problem = "free")
-    free_scaling   = compute_grid_scaling(; problem = "free")
-    free_gpu_f64   = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float64) : nothing
-    free_gpu_f32   = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float32) : nothing
-    waveguide_weak = compute_weak_scaling(; problem = "waveguide")
-    lloyd_weak     = compute_weak_scaling(; problem = "lloyd")
-    free_weak      = compute_weak_scaling(; problem = "free")
-    fan_strong     = compute_fan_strong_scaling()
-    fan_weak       = compute_fan_weak_scaling()
-    cpu_profile    = compute_cpu_profile()
-    gpu_profile    = CUDA.functional() ? compute_gpu_profile() : nothing
+    strong            = compute_strong_scaling(; problem = "waveguide")
+    scaling           = compute_grid_scaling(; problem = "waveguide")
+    gpu_f64           = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float64) : nothing
+    gpu_f32           = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float32) : nothing
+    lloyd_strong      = compute_strong_scaling(; problem = "lloyd")
+    free_strong       = compute_strong_scaling(; problem = "free")
+    free_scaling      = compute_grid_scaling(; problem = "free")
+    free_gpu_f64      = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float64) : nothing
+    free_gpu_f32      = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float32) : nothing
+    waveguide_weak    = compute_weak_scaling(; problem = "waveguide")
+    lloyd_weak        = compute_weak_scaling(; problem = "lloyd")
+    free_weak         = compute_weak_scaling(; problem = "free")
+    fan_strong        = compute_fan_strong_scaling()
+    fan_weak          = compute_fan_weak_scaling()
+    cpu_profile       = compute_cpu_profile()
+    gpu_profile       = CUDA.functional() ? compute_gpu_profile() : nothing
+    diffeqgpu_scaling = CUDA.functional() ? compute_diffeqgpu_ray_scaling() : nothing
 
     if !CUDA.functional()
         @warn "CUDA is not functional on this machine; skipping GPU benchmarks."
@@ -1268,7 +1465,7 @@ function load_or_compute(;
         free_strong, free_scaling, free_gpu_f64, free_gpu_f32,
         waveguide_weak, lloyd_weak, free_weak,
         fan_strong, fan_weak,
-        cpu_profile, gpu_profile,
+        cpu_profile, gpu_profile, diffeqgpu_scaling,
     )
     serialize(cache_file, results)
     println("Saved results to $cache_file")
@@ -1483,7 +1680,7 @@ function plot_cpu_profile(cp; prefix::String = "cpu_profile")
     return (p1, p2, p3, p4)
 end
 
-function plot_gpu_profile(gp; prefix::String = "gpu_profile")
+function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String = "GPU")
     hw  = gp.hw
     w64 = gp.wg_f64
     w32 = gp.wg_f32
@@ -1504,7 +1701,8 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
         xticks = (x_s, short_stages),
         ylabel = "Share of GPU Time [%]",
         ylims = (0, 112),
-        title = "GPU Kernel & Transfer Breakdown ($(hw.dev_name))",
+        title = "$(title_tag) Kernel & Transfer Breakdown ($(hw.dev_name))",
+        titlefontsize = 10,
         legend = :topleft, framestyle = :box,
         size = sz, margin = 5Plots.mm,
     )
@@ -1515,24 +1713,24 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
     savefig(p1, "$(prefix)_breakdown.pdf")
 
     # 2. Compute-bound vs Memory-bound empirical test: F64 -> F32 speedup per kernel
-    k_short  = ["fan", "bracket", "brent", "eigenray\npressure"]
+    k_short  = title_tag == "DiffEqGPU" ? ["fan\n(GPUTsit5)", "bracket", "brent\n(GPUTsit5)", "dynamic\n(GPUTsit5)"] : ["fan", "bracket", "brent", "eigenray\npressure"]
     speedups = [w64.times_ms[i] / max(w32.times_ms[i], 1e-6) for i in 1:4]
     colors_b = [sp <= 2.5 ? PAL_AMBER : PAL_BLUE for sp in speedups]
-    ymax_sp  = max(maximum(speedups) * 1.28, 6.0)
+    ymax_sp  = max(maximum(speedups) * 1.32, 6.0)
 
     p2 = bar(
         1:4, speedups;
-        color = colors_b, legend = false,
+        color = colors_b, label = false,
         xticks = (1:4, k_short),
         ylabel = "F64 / F32 Kernel Speedup [×]",
         ylims = (0, ymax_sp),
-        title = "GPU Compute vs. Memory Bound (F64 → F32 Speedup)",
+        title = "$(title_tag) Compute vs. Memory Bound (F64 → F32 Speedup)",
+        titlefontsize = 11,
+        legend = :topright,
         framestyle = :box,
         size = sz, margin = 5Plots.mm,
     )
-    hline!(p2, [2.0]; ls = :dash, lw = 1.6, color = :black)
-    annotate!(p2, 2.0, ymax_sp * 0.24,
-              text("dashed = 2× Mem-BW limit", 8, :center, :gray25))
+    hline!(p2, [2.0]; ls = :dash, lw = 1.6, color = :black, label = "2× Mem-BW limit")
     for (i, sp) in enumerate(speedups)
         tag = sp <= 2.5 ? "Mem-bound" : "Compute-bound"
         annotate!(p2, i, sp + ymax_sp * 0.06,
@@ -1555,7 +1753,8 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
         ylabel = "Performance [GFLOP/s]",
         xlims = (1e-2, 1e4),
         ylims = (1e-1, hw.peak_fp32_gflops * 3.0),
-        title = "GPU Roofline: F64 (filled) vs F32 (open) — BW=$(round(hw.peak_bw_gbs; digits=0)) GB/s",
+        title = "$(title_tag) Roofline: F64 (filled) vs F32 (open) — BW=$(round(hw.peak_bw_gbs; digits=0)) GB/s",
+        titlefontsize = 10,
         legend = :topleft, framestyle = :box,
         legendfontsize = 8,
         size = sz, margin = 5Plots.mm,
@@ -1570,6 +1769,8 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
     klabels = ["fan", "bracket", "brent", "dyn"]
     y_mults_64 = [0.42, 0.42, 0.42, 0.42]
     y_mults_32 = [2.2,  2.2,  2.2,  2.2]
+    x_mults_64 = title_tag == "DiffEqGPU" ? [0.85, 1.0, 1.25, 1.0] : [1.0, 1.0, 1.0, 1.0]
+    x_mults_32 = title_tag == "DiffEqGPU" ? [0.75, 1.0, 1.15, 1.0] : [1.0, 1.0, 1.0, 1.0]
     for i in 1:4
         ai64 = clamp(w64.ai[i], 1.5e-2, 7e3)
         gf64 = clamp(w64.gflops[i], 1.5e-1, hw.peak_fp64_gflops * 1.1)
@@ -1582,8 +1783,8 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
         scatter!(p3, [ai32], [gf32]; marker = markers[i], ms = 7, color = :white,
                  markerstrokecolor = kcolors[i], markerstrokewidth = 1.8, label = false)
 
-        annotate!(p3, ai64, gf64 * y_mults_64[i], text("$(klabels[i]) (64)", 8, :center, kcolors[i]))
-        annotate!(p3, ai32, gf32 * y_mults_32[i], text("$(klabels[i]) (32)", 8, :center, kcolors[i]))
+        annotate!(p3, ai64 * x_mults_64[i], gf64 * y_mults_64[i], text("$(klabels[i]) (64)", 8, :center, kcolors[i]))
+        annotate!(p3, ai32 * x_mults_32[i], gf32 * y_mults_32[i], text("$(klabels[i]) (32)", 8, :center, kcolors[i]))
     end
     savefig(p3, "$(prefix)_roofline.pdf")
 
@@ -1596,7 +1797,7 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
         xticks = (1:4, k_short),
         ylabel = "Registers / Thread",
         ylims = (0, ymax_r),
-        title = "GPU Register Pressure & Occupancy (Waveguide F64)",
+        title = "$(title_tag) Register Pressure & Occupancy (Waveguide F64)",
         legend = :topleft, framestyle = :box,
         size = sz, margin = 5Plots.mm, right_margin = 12Plots.mm,
     )
@@ -1619,6 +1820,64 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile")
     return (p1, p2, p3, p4)
 end
 
+function plot_free_space_ray_fan_scaling(res; savepath::String = "free_space_ray_fan_scaling.pdf")
+    p1 = plot(
+        res.cpu_counts, res.t_cpu;
+        xscale = :log10, yscale = :log10,
+        marker = :circle, lw = 2.2, color = PAL_BLUE,
+        label = "CPU ($(res.nthreads) threads, Tsit5 F64)",
+        xlabel = "Number of 3D Dynamic Rays N",
+        ylabel = "Runtime [s]",
+        title = "(a) Runtime vs. Ray Count",
+        titlefontsize = 11,
+        legend = :topleft, framestyle = :box,
+        top_margin = 4Plots.mm,
+    )
+    plot!(p1, res.gpu_counts, res.t_gpu_f64; marker = :square, lw = 2.2, color = PAL_AMBER,
+          label = "Custom CUDA (DP5 F64)")
+    plot!(p1, res.gpu_counts, res.t_deq_f64; marker = :diamond, lw = 2.2, color = PAL_TEAL,
+          label = "DiffEqGPU (GPUTsit5 F64)")
+    plot!(p1, res.gpu_counts, res.t_gpu_f32; marker = :square, lw = 1.8, ls = :dash,
+          color = PAL_AMBER, markercolor = :white, markerstrokecolor = PAL_AMBER,
+          label = "Custom CUDA (DP5 F32)")
+    plot!(p1, res.gpu_counts, res.t_deq_f32; marker = :diamond, lw = 1.8, ls = :dash,
+          color = PAL_TEAL, markercolor = :white, markerstrokecolor = PAL_TEAL,
+          label = "DiffEqGPU (GPUTsit5 F32)")
+
+    p2 = plot(
+        res.cpu_counts, res.cpu_counts ./ res.t_cpu;
+        xscale = :log10, yscale = :log10,
+        marker = :circle, lw = 2.2, color = PAL_BLUE,
+        label = "CPU ($(res.nthreads) threads, F64)",
+        xlabel = "Number of 3D Dynamic Rays N",
+        ylabel = "Throughput [rays / s]",
+        title = "(b) Throughput vs. Ray Count",
+        titlefontsize = 11,
+        legend = :bottomright, framestyle = :box,
+        top_margin = 4Plots.mm,
+    )
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_gpu_f64; marker = :square, lw = 2.2, color = PAL_AMBER,
+          label = "Custom CUDA F64")
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_deq_f64; marker = :diamond, lw = 2.2, color = PAL_TEAL,
+          label = "DiffEqGPU F64")
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_gpu_f32; marker = :square, lw = 1.8, ls = :dash,
+          color = PAL_AMBER, markercolor = :white, markerstrokecolor = PAL_AMBER,
+          label = "Custom CUDA F32")
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_deq_f32; marker = :diamond, lw = 1.8, ls = :dash,
+          color = PAL_TEAL, markercolor = :white, markerstrokecolor = PAL_TEAL,
+          label = "DiffEqGPU F32")
+
+    p = plot(
+        p1, p2;
+        layout = (1, 2), size = (1100, 470),
+        plot_title = "Free-Space Ray Tracing Scaling (g=$(res.g) s⁻¹, No Callbacks) — $(res.dev_name)",
+        plot_titlefontsize = 11,
+        margin = 5Plots.mm,
+    )
+    savefig(p, savepath)
+    return p
+end
+
 if abspath(PROGRAM_FILE) == @__FILE__()
     flags   = parse_recompute_flags(ARGS)
     results = load_or_compute(;
@@ -1630,26 +1889,28 @@ if abspath(PROGRAM_FILE) == @__FILE__()
         recompute_weak        = flags.recompute_weak,
         recompute_fan         = flags.recompute_fan,
         recompute_profile     = flags.recompute_profile,
+        recompute_diffeqgpu   = flags.recompute_diffeqgpu,
     )
 
-    strong         = haskey(results, :strong)         ? results.strong         : nothing
-    scaling        = haskey(results, :scaling)        ? results.scaling        : nothing
-    gpu_f64        = haskey(results, :gpu_f64)        ? results.gpu_f64        : nothing
-    gpu_f32        = haskey(results, :gpu_f32)        ? results.gpu_f32        : nothing
-    lloyd_strong   = haskey(results, :lloyd_strong)   ? results.lloyd_strong   : nothing
-    free_strong    = haskey(results, :free_strong)    ? results.free_strong    : nothing
-    free_scaling   = haskey(results, :free_scaling)   ? results.free_scaling   : nothing
-    free_gpu_f64   = haskey(results, :free_gpu_f64)   ? results.free_gpu_f64   : nothing
-    free_gpu_f32   = haskey(results, :free_gpu_f32)   ? results.free_gpu_f32   : nothing
-    waveguide_weak = haskey(results, :waveguide_weak) ? results.waveguide_weak : nothing
-    lloyd_weak     = haskey(results, :lloyd_weak)     ? results.lloyd_weak     : nothing
-    free_weak      = haskey(results, :free_weak)      ? results.free_weak      : nothing
-    fan_strong     = haskey(results, :fan_strong)     ? results.fan_strong     : nothing
-    fan_weak       = haskey(results, :fan_weak)       ? results.fan_weak       : nothing
-    cpu_profile    = haskey(results, :cpu_profile)    ? results.cpu_profile    : nothing
-    gpu_profile    = haskey(results, :gpu_profile)    ? results.gpu_profile    : nothing
+    strong            = haskey(results, :strong)            ? results.strong            : nothing
+    scaling           = haskey(results, :scaling)           ? results.scaling           : nothing
+    gpu_f64           = haskey(results, :gpu_f64)           ? results.gpu_f64           : nothing
+    gpu_f32           = haskey(results, :gpu_f32)           ? results.gpu_f32           : nothing
+    lloyd_strong      = haskey(results, :lloyd_strong)      ? results.lloyd_strong      : nothing
+    free_strong       = haskey(results, :free_strong)       ? results.free_strong       : nothing
+    free_scaling      = haskey(results, :free_scaling)      ? results.free_scaling      : nothing
+    free_gpu_f64      = haskey(results, :free_gpu_f64)      ? results.free_gpu_f64      : nothing
+    free_gpu_f32      = haskey(results, :free_gpu_f32)      ? results.free_gpu_f32      : nothing
+    waveguide_weak    = haskey(results, :waveguide_weak)    ? results.waveguide_weak    : nothing
+    lloyd_weak        = haskey(results, :lloyd_weak)        ? results.lloyd_weak        : nothing
+    free_weak         = haskey(results, :free_weak)         ? results.free_weak         : nothing
+    fan_strong        = haskey(results, :fan_strong)        ? results.fan_strong        : nothing
+    fan_weak          = haskey(results, :fan_weak)          ? results.fan_weak          : nothing
+    cpu_profile       = haskey(results, :cpu_profile)       ? results.cpu_profile       : nothing
+    gpu_profile       = haskey(results, :gpu_profile)       ? results.gpu_profile       : nothing
+    diffeqgpu_scaling = haskey(results, :diffeqgpu_scaling) ? results.diffeqgpu_scaling : nothing
 
-    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong || flags.recompute_weak || flags.recompute_fan || flags.recompute_profile
+    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong || flags.recompute_weak || flags.recompute_fan || flags.recompute_profile || flags.recompute_diffeqgpu
     show_all   = !any_subset || flags.recompute || flags.recompute_gpu
 
     if show_all && !isnothing(strong)
@@ -1735,5 +1996,9 @@ if abspath(PROGRAM_FILE) == @__FILE__()
         for p in plot_gpu_profile(gpu_profile; prefix = "gpu_profile")
             display(p)
         end
+    end
+    if (show_all || flags.recompute_diffeqgpu) && !isnothing(diffeqgpu_scaling)
+        p_deq = plot_free_space_ray_fan_scaling(diffeqgpu_scaling; savepath = "free_space_ray_fan_scaling.pdf")
+        display(p_deq)
     end
 end

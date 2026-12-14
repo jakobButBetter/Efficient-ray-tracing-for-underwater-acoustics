@@ -18,6 +18,7 @@ Both modules solve the 3D kinematic and dynamic (paraxial) ray equations in stra
 |---|---|
 | [`ray_tracing.jl`](ray_tracing.jl) | CPU ray-tracing module (`RayTracing`), built on `DifferentialEquations.jl`, `ForwardDiff.jl`, and `Roots.jl`. |
 | [`ray_tracing_gpu.jl`](ray_tracing_gpu.jl) | CUDA GPU ray-tracing module (`RayTracingGPU`), with a custom Dormand–Prince 5(4) integrator, 3D dual numbers (`Dual3`), and 4-stage GPU eigenray pipeline. |
+| [`ray_tracing_diffeqGPU.jl`](ray_tracing_diffeqGPU.jl) | Minimal free-space 3D dynamic ray-fan module (`RayTracingDiffEqGPU`) built on unmodified `DiffEqGPU.jl` (`GPUTsit5` + `vectorized_asolve`, no callbacks). |
 | [`analytical_solutions.jl`](analytical_solutions.jl) | Analytical point-source fields (free space, Lloyd's mirror) and analytical single-ray solutions for linear and $n^2$-linear profiles, plus TL plotting helpers. |
 | [`tests.jl`](tests.jl) | CPU verification suite comparing numerical rays and TL fields against analytical solutions. |
 | [`gpu_test.jl`](gpu_test.jl) | GPU verification script comparing `eigenray_tl_gpu` against analytical free-space and Lloyd's mirror solutions. |
@@ -333,6 +334,7 @@ julia -t 16 benchmark.jl --recompute-free-strong  # Free-Space CPU strong scalin
 julia -t 16 benchmark.jl --recompute-weak         # CPU weak scaling (Waveguide, Lloyd, Free Space)
 julia -t 16 benchmark.jl --recompute-fan          # Single-source massive ray-fan strong & weak scaling
 julia -t 16 benchmark.jl --recompute-profile      # CPU & GPU profiling graphs (cpu_profile_*.pdf, gpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute-diffeqgpu # Free-space ray-fan scaling: CPU vs. Custom GPU vs. DiffEqGPU (free_space_ray_fan_scaling.pdf)
 julia -t 16 benchmark.jl --recompute              # Recompute everything from scratch
 ```
 
