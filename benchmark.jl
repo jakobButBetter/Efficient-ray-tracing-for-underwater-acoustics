@@ -1473,7 +1473,8 @@ function load_or_compute(;
 end
 
 # -------------------------------------------------------------------------
-# Plotting functions
+# Plotting functions — formatted for \documentclass[a4paper,11pt,twoside,pdftex]{article}
+# Standard A4 \textwidth ≈ 127 mm (5.0 in); 480 px at 100 dpi ≈ 122 mm (~1:1 scale).
 # -------------------------------------------------------------------------
 # High-contrast blue-anchored complementary palette (deep navy + vibrant amber + emerald-teal + coral)
 const PAL_BLUE  = colorant"#1B4F72"
@@ -1482,17 +1483,31 @@ const PAL_TEAL  = colorant"#16A085"
 const PAL_CORAL = colorant"#D94F3D"
 const PAL_GRAY  = colorant"#5D6D7E"
 
+const A4_FIG_SIZE   = (480, 315)
+const A4_WIDE_SIZE  = (500, 325)
+const A4_TWINX_SIZE = (500, 320)
+const A4_STYLE = (;
+    fontfamily     = "Computer Modern",
+    titlefontsize  = 10,
+    guidefontsize  = 10,
+    tickfontsize   = 9,
+    legendfontsize = 8,
+    framestyle     = :box,
+    margin         = 4Plots.mm,
+)
+
 function plot_strong_scaling(
     s;
-    title::String = "Waveguide Eigenray Strong Scaling (8 cores / 16 threads)",
+    title::String = "Waveguide Strong Scaling (8 cores / 16 threads)",
     savepath::String = "waveguide_speedup.pdf",
 )
     p = plot(
         s.thread_counts, s.speedup;
         marker = :circle, lw = 2, color = PAL_BLUE, label = "Measured speedup",
-        xlabel = "Threads", ylabel = "Speedup (T₁ / Tₚ)",
+        xlabel = raw"Threads $p$", ylabel = raw"Speedup $T_1 / T_p$",
         title = title,
-        xticks = s.thread_counts, legend = :topleft, framestyle = :box,
+        xticks = s.thread_counts, legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
     plot!(p, s.thread_counts, Float64.(s.thread_counts); ls = :dash, color = PAL_GRAY, label = "Ideal linear")
     vline!(p, [8]; ls = :dot, lw = 1.8, color = PAL_CORAL, label = "8 physical cores")
@@ -1502,71 +1517,74 @@ end
 
 function plot_weak_scaling(
     w;
-    title::String = "Eigenray Weak Scaling (8 cores / 16 threads)",
-    savepath::String = "weak_scaling.pdf",
+    title::String = "Eigenray Weak Scaling",
+    prefix::String = "weak_scaling",
 )
     xlab = haskey(w, :n_rays_per_thread) ?
-        "Threads (N_rays = $(w.n_rays_per_thread) × p)" :
-        "Threads (nr = $(w.nr_per_thread) × p)"
+        "Threads \$p\$ (\$N_{\\mathrm{rays}} = $(w.n_rays_per_thread) \\times p\$)" :
+        "Threads \$p\$ (\$n_r = $(w.nr_per_thread) \\times p\$)"
 
     p1 = plot(
         w.thread_counts, w.t_meds;
         marker = :circle, lw = 2, color = PAL_BLUE, label = "Measured runtime",
         xlabel = xlab,
         ylabel = "Runtime [s]",
-        title = "(a) Runtime vs. Threads",
-        xticks = w.thread_counts, ylims = (0, max(maximum(w.t_meds), w.t_meds[1]) * 1.15),
-        legend = :topleft, framestyle = :box,
+        title = "$(title) — Runtime",
+        xticks = w.thread_counts, ylims = (0, max(maximum(w.t_meds), w.t_meds[1]) * 1.18),
+        legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
-    hline!(p1, [w.t_meds[1]]; ls = :dash, color = PAL_GRAY, label = "Ideal constant (T₁)")
+    hline!(p1, [w.t_meds[1]]; ls = :dash, color = PAL_GRAY, label = raw"Ideal constant ($T_1$)")
     vline!(p1, [8]; ls = :dot, lw = 1.8, color = PAL_CORAL, label = "8 physical cores")
+    savefig(p1, "$(prefix)_runtime.pdf")
 
     p2 = plot(
         w.thread_counts, w.efficiency;
-        marker = :square, lw = 2, color = PAL_TEAL, label = "Efficiency (T₁ / Tₚ)",
+        marker = :square, lw = 2, color = PAL_TEAL, label = raw"Efficiency ($T_1 / T_p$)",
         xlabel = xlab,
-        ylabel = "Weak-Scaling Efficiency",
-        title = "(b) Efficiency vs. Threads",
-        xticks = w.thread_counts, ylims = (0, 1.15),
-        legend = :topright, framestyle = :box,
+        ylabel = raw"Weak-Scaling Efficiency $T_1 / T_p$",
+        title = "$(title) — Efficiency",
+        xticks = w.thread_counts, ylims = (0, 1.18),
+        legend = :topright,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
     hline!(p2, [1.0]; ls = :dash, color = PAL_GRAY, label = "Ideal (1.0)")
     vline!(p2, [8]; ls = :dot, lw = 1.8, color = PAL_CORAL, label = "8 physical cores")
+    savefig(p2, "$(prefix)_efficiency.pdf")
 
-    p = plot(p1, p2; layout = (1, 2), size = (1000, 420), plot_title = title, margin = 4Plots.mm)
-    savefig(p, savepath)
-    return p
+    return (p1, p2)
 end
 
 function plot_grid_scaling(
     g_cpu;
     gpu_f64 = nothing,
     gpu_f32 = nothing,
-    title::String = "Eigenray Grid-Density Scaling: CPU vs GPU",
+    title::String = "Waveguide Grid Scaling: CPU vs. GPU",
     savepath::String = "waveguide_scaling.pdf",
 )
     p = plot(
         g_cpu.Ns, g_cpu.t_meds;
         xscale = :log10, yscale = :log10,
         marker = :circle, lw = 2, color = PAL_BLUE,
-        label = "CPU ($(g_cpu.nthreads) threads, α=$(round(g_cpu.alpha; digits=2)))",
-        xlabel = "Total grid points N = nr × nz",
+        label = "CPU ($(g_cpu.nthreads)T, \$\\alpha = $(round(g_cpu.alpha; digits=2))\$)",
+        xlabel = raw"Total Grid Points $N = n_r \times n_z$",
         ylabel = "Runtime [s]",
         title = title,
-        legend = :topleft, framestyle = :box,
+        legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
     if !isnothing(gpu_f64)
         plot!(
             p, gpu_f64.Ns, gpu_f64.t_meds;
             marker = :square, lw = 2, color = PAL_AMBER,
-            label = "GPU Float64 (α=$(round(gpu_f64.alpha; digits=2)))",
+            label = "GPU F64 (\$\\alpha = $(round(gpu_f64.alpha; digits=2))\$)",
         )
     end
     if !isnothing(gpu_f32)
         plot!(
             p, gpu_f32.Ns, gpu_f32.t_meds;
             marker = :diamond, lw = 2, color = PAL_TEAL,
-            label = "GPU Float32 (α=$(round(gpu_f32.alpha; digits=2)))",
+            label = "GPU F32 (\$\\alpha = $(round(gpu_f32.alpha; digits=2))\$)",
         )
     end
     savefig(p, savepath)
@@ -1574,8 +1592,6 @@ function plot_grid_scaling(
 end
 
 function plot_cpu_profile(cp; prefix::String = "cpu_profile")
-    sz = (700, 460)
-
     # 1. Stage time breakdown (%) for Waveguide vs Free Space
     wg   = cp.wg_stages
     fr   = cp.free_stages
@@ -1589,18 +1605,19 @@ function plot_cpu_profile(cp; prefix::String = "cpu_profile")
     p1 = bar(
         x_pos .- 0.18, wg_p;
         bar_width = 0.34, color = PAL_BLUE,
-        label = @sprintf("Waveguide (%.2fs)", sum(wg_t)),
+        label = @sprintf("Waveguide (%.2f s)", sum(wg_t)),
         xticks = (x_pos, stage_labels),
         ylabel = "Share of CPU Time [%]",
-        ylims = (0, max(maximum(wg_p), maximum(fr_p)) * 1.22),
+        ylims = (0, max(maximum(wg_p), maximum(fr_p)) * 1.24),
         title = "CPU Stage Breakdown (1 thread)",
-        legend = :topright, framestyle = :box,
-        size = sz, margin = 5Plots.mm,
+        legend = :topright,
+        size = A4_FIG_SIZE, A4_STYLE...,
+        tickfontsize = 8,
     )
     bar!(
         p1, x_pos .+ 0.18, fr_p;
         bar_width = 0.34, color = PAL_AMBER,
-        label = @sprintf("Free Space (%.2fs)", sum(fr_t)),
+        label = @sprintf("Free Space (%.2f s)", sum(fr_t)),
     )
     savefig(p1, "$(prefix)_stages.pdf")
 
@@ -1610,28 +1627,28 @@ function plot_cpu_profile(cp; prefix::String = "cpu_profile")
     short_cat = Dict(
         "ODE Solver & Callbacks" => "ODE Solver\n& Callbacks",
         "Reflections & AD"       => "Reflections\n& AD",
-        "Ray Physics RHS"        => "Ray Physics\nRHS",
+        "Ray Physics RHS"        => "Physics\nRHS",
         "Root Finding (Brent)"   => "Brent\nRooting",
         "GC & Allocator"         => "GC &\nAllocator",
         "Other / Runtime"        => "Other /\nRuntime",
     )
     cats = [get(short_cat, c, c) for c in s.categories[ord]]
     pcts = s.pcts[ord]
-    ymax_b = max(maximum(pcts) * 1.22, 10.0)
+    ymax_b = max(maximum(pcts) * 1.24, 10.0)
     p2 = bar(
         1:length(cats), pcts;
         xticks = (1:length(cats), cats),
         ylabel = "Active CPU Time [%]",
         ylims = (0, ymax_b),
         color = PAL_BLUE, legend = false,
-        title = "CPU Function Sampling Profile ($(s.total_samples) active samples)",
-        framestyle = :box,
+        title = "CPU Function Sampling ($(s.total_samples) active samples)",
+        size = A4_WIDE_SIZE, A4_STYLE...,
         tickfontsize = 8,
-        size = sz, margin = 5Plots.mm,
+        bottom_margin = 5Plots.mm,
     )
     for (idx, val) in enumerate(pcts)
-        annotate!(p2, idx, val + ymax_b * 0.03,
-                  text(@sprintf("%.1f%%", val), 8, :center))
+        annotate!(p2, idx, val + ymax_b * 0.035,
+                  text(@sprintf("%.1f%%", val), 8, "Computer Modern", :center))
     end
     savefig(p2, "$(prefix)_sampling.pdf")
 
@@ -1643,13 +1660,13 @@ function plot_cpu_profile(cp; prefix::String = "cpu_profile")
         r_v, c_t;
         lw = 2, marker = :circle, ms = 2.5, color = PAL_BLUE,
         label = "Measured column time",
-        xlabel = "Receiver Range r [m]",
+        xlabel = raw"Receiver Range $r$ [m]",
         ylabel = "Column Runtime [ms]",
         title = "CPU Work Skew Across Range Columns (Waveguide)",
-        legend = :topleft, framestyle = :box,
-        size = sz, margin = 5Plots.mm,
+        legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
-    plot!(p3, r_v, r2_scale .* (r_v .^ 2); ls = :dash, lw = 1.8, color = PAL_AMBER, label = "O(r²) trend")
+    plot!(p3, r_v, r2_scale .* (r_v .^ 2); ls = :dash, lw = 1.8, color = PAL_AMBER, label = raw"$O(r^2)$ trend")
     savefig(p3, "$(prefix)_load_skew.pdf")
 
     # 4. GC overhead (%) and heap allocation rate (GB/s) vs threads
@@ -1658,13 +1675,14 @@ function plot_cpu_profile(cp; prefix::String = "cpu_profile")
         ths, cp.alloc_gbs;
         marker = :circle, lw = 2, color = PAL_BLUE,
         label = "Alloc rate [GB/s]",
-        xlabel = "CPU Threads",
+        xlabel = raw"CPU Threads $p$",
         ylabel = "Heap Alloc Rate [GB/s]",
         xticks = ths,
-        ylims = (0, max(maximum(cp.alloc_gbs) * 1.25, 0.5)),
+        ylims = (0, max(maximum(cp.alloc_gbs) * 1.28, 0.5)),
         title = "CPU Heap Allocation Rate & GC Time vs. Threads",
-        legend = :topleft, framestyle = :box,
-        size = sz, margin = 5Plots.mm, right_margin = 12Plots.mm,
+        legend = :topleft,
+        size = A4_TWINX_SIZE, A4_STYLE...,
+        right_margin = 14Plots.mm,
     )
     p4_r = twinx(p4)
     plot!(
@@ -1672,8 +1690,10 @@ function plot_cpu_profile(cp; prefix::String = "cpu_profile")
         marker = :square, lw = 2, ls = :dash, color = PAL_AMBER,
         label = "GC time [%]",
         ylabel = "Stop-the-World GC [%]",
-        ylims = (0, max(maximum(cp.gc_pcts) * 1.35, 10.0)),
+        ylims = (0, max(maximum(cp.gc_pcts) * 1.38, 10.0)),
         legend = :topright,
+        fontfamily = "Computer Modern",
+        guidefontsize = 10, tickfontsize = 9, legendfontsize = 8,
     )
     savefig(p4, "$(prefix)_gc_alloc.pdf")
 
@@ -1685,10 +1705,9 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
     w64 = gp.wg_f64
     w32 = gp.wg_f32
     f64 = gp.free_f64
-    sz  = (700, 460)
 
     # 1. Per-stage GPU time breakdown (%) across Waveguide F64, Waveguide F32, Free F64
-    short_stages = ["Fan", "Bracket", "Brent", "Dynamic", "Memcpy/Fill"]
+    short_stages = ["Fan", "Bracket", "Brent", "Dynamic", "Memcpy/\nFill"]
     p_w64 = 100.0 .* w64.times_ms ./ max(w64.total_ms, 1e-12)
     p_w32 = 100.0 .* w32.times_ms ./ max(w32.total_ms, 1e-12)
     p_f64 = 100.0 .* f64.times_ms ./ max(f64.total_ms, 1e-12)
@@ -1700,11 +1719,11 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
         label = @sprintf("WG F64 (%.1f ms)", w64.total_ms),
         xticks = (x_s, short_stages),
         ylabel = "Share of GPU Time [%]",
-        ylims = (0, 112),
-        title = "$(title_tag) Kernel & Transfer Breakdown ($(hw.dev_name))",
-        titlefontsize = 10,
-        legend = :topleft, framestyle = :box,
-        size = sz, margin = 5Plots.mm,
+        ylims = (0, 114),
+        title = "$(title_tag) Kernel & Transfer Breakdown\n($(hw.dev_name))",
+        legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
+        tickfontsize = 8, top_margin = 5Plots.mm,
     )
     bar!(p1, x_s,        p_w32; bar_width = 0.24, color = PAL_AMBER,
          label = @sprintf("WG F32 (%.1f ms)", w32.total_ms))
@@ -1716,25 +1735,24 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
     k_short  = title_tag == "DiffEqGPU" ? ["fan\n(GPUTsit5)", "bracket", "brent\n(GPUTsit5)", "dynamic\n(GPUTsit5)"] : ["fan", "bracket", "brent", "eigenray\npressure"]
     speedups = [w64.times_ms[i] / max(w32.times_ms[i], 1e-6) for i in 1:4]
     colors_b = [sp <= 2.5 ? PAL_AMBER : PAL_BLUE for sp in speedups]
-    ymax_sp  = max(maximum(speedups) * 1.32, 6.0)
+    ymax_sp  = max(maximum(speedups) * 1.40, 6.0)
 
     p2 = bar(
         1:4, speedups;
         color = colors_b, label = false,
         xticks = (1:4, k_short),
-        ylabel = "F64 / F32 Kernel Speedup [×]",
+        ylabel = raw"F64 / F32 Kernel Speedup [$\times$]",
         ylims = (0, ymax_sp),
-        title = "$(title_tag) Compute vs. Memory Bound (F64 → F32 Speedup)",
-        titlefontsize = 11,
-        legend = :topright,
-        framestyle = :box,
-        size = sz, margin = 5Plots.mm,
+        title = "$(title_tag) Compute vs. Memory Bound\n(F64 \$\\to\$ F32 Speedup)",
+        legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
+        tickfontsize = 8, top_margin = 5Plots.mm,
     )
-    hline!(p2, [2.0]; ls = :dash, lw = 1.6, color = :black, label = "2× Mem-BW limit")
+    hline!(p2, [2.0]; ls = :dash, lw = 1.6, color = :black, label = raw"$2\times$ Mem-BW limit")
     for (i, sp) in enumerate(speedups)
         tag = sp <= 2.5 ? "Mem-bound" : "Compute-bound"
-        annotate!(p2, i, sp + ymax_sp * 0.06,
-                  text(@sprintf("%.1f×\n(%s)", sp, tag), 8, :center))
+        annotate!(p2, i, sp + ymax_sp * 0.065,
+                  text(@sprintf("%.1fx\n(%s)", sp, tag), 8, "Computer Modern", :center))
     end
     savefig(p2, "$(prefix)_f64_vs_f32.pdf")
 
@@ -1752,14 +1770,13 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
         xlabel = "Arithmetic Intensity [FLOP / Byte]",
         ylabel = "Performance [GFLOP/s]",
         xlims = (1e-2, 1e4),
-        ylims = (1e-1, hw.peak_fp32_gflops * 3.0),
-        title = "$(title_tag) Roofline: F64 (filled) vs F32 (open) — BW=$(round(hw.peak_bw_gbs; digits=0)) GB/s",
-        titlefontsize = 10,
-        legend = :topleft, framestyle = :box,
-        legendfontsize = 8,
-        size = sz, margin = 5Plots.mm,
+        ylims = (1e-1, hw.peak_fp32_gflops * 4.0),
+        title = "$(title_tag) Roofline: F64 (filled) vs. F32 (open)\n(BW = $(round(Int, hw.peak_bw_gbs)) GB/s)",
+        legend = :topleft,
+        size = A4_WIDE_SIZE, A4_STYLE...,
+        legendfontsize = 7, top_margin = 5Plots.mm,
     )
-    plot!(p3, ai_grid, roof_fp64; lw = 2.4, color = :black,
+    plot!(p3, ai_grid, roof_fp64; lw = 2.2, color = :black,
           label = @sprintf("FP64 Roof (%.0f GFLOP/s)", hw.peak_fp64_gflops))
     vline!(p3, [ridge64]; ls = :dot, color = :gray40,
            label = @sprintf("FP64 ridge (%.2f F/B)", ridge64))
@@ -1767,10 +1784,10 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
     markers = [:circle, :diamond, :square, :utriangle]
     kcolors = [PAL_TEAL, PAL_BLUE, PAL_AMBER, PAL_CORAL]
     klabels = ["fan", "bracket", "brent", "dyn"]
-    y_mults_64 = [0.42, 0.42, 0.42, 0.42]
-    y_mults_32 = [2.2,  2.2,  2.2,  2.2]
-    x_mults_64 = title_tag == "DiffEqGPU" ? [0.85, 1.0, 1.25, 1.0] : [1.0, 1.0, 1.0, 1.0]
-    x_mults_32 = title_tag == "DiffEqGPU" ? [0.75, 1.0, 1.15, 1.0] : [1.0, 1.0, 1.0, 1.0]
+    y_mults_64 = [0.38, 0.38, 0.38, 0.38]
+    y_mults_32 = [2.4,  2.4,  2.4,  2.4]
+    x_mults_64 = title_tag == "DiffEqGPU" ? [0.85, 1.0, 1.25, 1.0] : [1.0, 1.0, 1.35, 0.70]
+    x_mults_32 = title_tag == "DiffEqGPU" ? [0.75, 1.0, 1.15, 1.0] : [1.0, 1.0, 1.0, 0.90]
     for i in 1:4
         ai64 = clamp(w64.ai[i], 1.5e-2, 7e3)
         gf64 = clamp(w64.gflops[i], 1.5e-1, hw.peak_fp64_gflops * 1.1)
@@ -1778,18 +1795,20 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
         gf32 = clamp(w32.gflops[i], 1.5e-1, hw.peak_fp32_gflops * 1.1)
 
         plot!(p3, [ai64, ai32], [gf64, gf32]; ls = :dot, lw = 1.2, color = kcolors[i], label = false)
-        scatter!(p3, [ai64], [gf64]; marker = markers[i], ms = 7, color = kcolors[i],
+        scatter!(p3, [ai64], [gf64]; marker = markers[i], ms = 6, color = kcolors[i],
                  markerstrokecolor = :black, markerstrokewidth = 0.8, label = false)
-        scatter!(p3, [ai32], [gf32]; marker = markers[i], ms = 7, color = :white,
-                 markerstrokecolor = kcolors[i], markerstrokewidth = 1.8, label = false)
+        scatter!(p3, [ai32], [gf32]; marker = markers[i], ms = 6, color = :white,
+                 markerstrokecolor = kcolors[i], markerstrokewidth = 1.6, label = false)
 
-        annotate!(p3, ai64 * x_mults_64[i], gf64 * y_mults_64[i], text("$(klabels[i]) (64)", 8, :center, kcolors[i]))
-        annotate!(p3, ai32 * x_mults_32[i], gf32 * y_mults_32[i], text("$(klabels[i]) (32)", 8, :center, kcolors[i]))
+        annotate!(p3, ai64 * x_mults_64[i], gf64 * y_mults_64[i],
+                  text("$(klabels[i]) (64)", 7, "Computer Modern", :center, kcolors[i]))
+        annotate!(p3, ai32 * x_mults_32[i], gf32 * y_mults_32[i],
+                  text("$(klabels[i]) (32)", 7, "Computer Modern", :center, kcolors[i]))
     end
     savefig(p3, "$(prefix)_roofline.pdf")
 
     # 4. Registers per thread & theoretical occupancy (Waveguide Float64)
-    ymax_r = max(maximum(w64.registers) * 1.28, 64.0)
+    ymax_r = max(maximum(w64.registers) * 1.32, 64.0)
     p4 = bar(
         (1:4) .- 0.18, Float64.(w64.registers);
         bar_width = 0.34, color = PAL_BLUE,
@@ -1797,14 +1816,15 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
         xticks = (1:4, k_short),
         ylabel = "Registers / Thread",
         ylims = (0, ymax_r),
-        title = "$(title_tag) Register Pressure & Occupancy (Waveguide F64)",
-        legend = :topleft, framestyle = :box,
-        size = sz, margin = 5Plots.mm, right_margin = 12Plots.mm,
+        title = "$(title_tag) Register Pressure & Occupancy\n(Waveguide F64)",
+        legend = :topleft,
+        size = A4_TWINX_SIZE, A4_STYLE...,
+        tickfontsize = 8, top_margin = 5Plots.mm, right_margin = 14Plots.mm,
     )
     for i in 1:4
         spill_str = w64.local_mem_bytes[i] > 0 ? "\n($(w64.local_mem_bytes[i])B spill)" : ""
-        annotate!(p4, i - 0.18, w64.registers[i] + ymax_r * 0.05,
-                  text("$(w64.registers[i])$spill_str", 8, :center))
+        annotate!(p4, i - 0.18, w64.registers[i] + ymax_r * 0.055,
+                  text("$(w64.registers[i])$spill_str", 7, "Computer Modern", :center))
     end
     p4_r = twinx(p4)
     bar!(
@@ -1812,70 +1832,70 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
         bar_width = 0.34, color = PAL_AMBER,
         label = "Occupancy [%]",
         ylabel = "Theoretical Occupancy [%]",
-        ylims = (0, 118.0),
+        ylims = (0, 122.0),
         legend = :topright,
+        fontfamily = "Computer Modern",
+        guidefontsize = 10, tickfontsize = 9, legendfontsize = 8,
     )
     savefig(p4, "$(prefix)_occupancy.pdf")
 
     return (p1, p2, p3, p4)
 end
 
-function plot_free_space_ray_fan_scaling(res; savepath::String = "free_space_ray_fan_scaling.pdf")
+function plot_free_space_ray_fan_scaling(res; prefix::String = "free_space_ray_fan")
+    sub = "(\$g = $(res.g)\\,\\mathrm{s}^{-1}\$, $(res.dev_name))"
+
     p1 = plot(
         res.cpu_counts, res.t_cpu;
         xscale = :log10, yscale = :log10,
-        marker = :circle, lw = 2.2, color = PAL_BLUE,
-        label = "CPU ($(res.nthreads) threads, Tsit5 F64)",
-        xlabel = "Number of 3D Dynamic Rays N",
+        marker = :circle, lw = 2.0, color = PAL_BLUE,
+        label = "CPU ($(res.nthreads)T, Tsit5 F64)",
+        xlabel = raw"Number of 3D Dynamic Rays $N$",
         ylabel = "Runtime [s]",
-        title = "(a) Runtime vs. Ray Count",
-        titlefontsize = 11,
-        legend = :topleft, framestyle = :box,
-        top_margin = 4Plots.mm,
+        ylims = (1e-4, 2.0),
+        title = "Free-Space Ray-Fan Runtime\n$(sub)",
+        legend = :topleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
+        legendfontsize = 7, top_margin = 5Plots.mm,
     )
-    plot!(p1, res.gpu_counts, res.t_gpu_f64; marker = :square, lw = 2.2, color = PAL_AMBER,
+    plot!(p1, res.gpu_counts, res.t_gpu_f64; marker = :square, lw = 2.0, color = PAL_AMBER,
           label = "Custom CUDA (DP5 F64)")
-    plot!(p1, res.gpu_counts, res.t_deq_f64; marker = :diamond, lw = 2.2, color = PAL_TEAL,
+    plot!(p1, res.gpu_counts, res.t_deq_f64; marker = :diamond, lw = 2.0, color = PAL_TEAL,
           label = "DiffEqGPU (GPUTsit5 F64)")
-    plot!(p1, res.gpu_counts, res.t_gpu_f32; marker = :square, lw = 1.8, ls = :dash,
+    plot!(p1, res.gpu_counts, res.t_gpu_f32; marker = :square, lw = 1.6, ls = :dash,
           color = PAL_AMBER, markercolor = :white, markerstrokecolor = PAL_AMBER,
           label = "Custom CUDA (DP5 F32)")
-    plot!(p1, res.gpu_counts, res.t_deq_f32; marker = :diamond, lw = 1.8, ls = :dash,
+    plot!(p1, res.gpu_counts, res.t_deq_f32; marker = :diamond, lw = 1.6, ls = :dash,
           color = PAL_TEAL, markercolor = :white, markerstrokecolor = PAL_TEAL,
           label = "DiffEqGPU (GPUTsit5 F32)")
+    savefig(p1, "$(prefix)_runtime.pdf")
 
     p2 = plot(
         res.cpu_counts, res.cpu_counts ./ res.t_cpu;
         xscale = :log10, yscale = :log10,
-        marker = :circle, lw = 2.2, color = PAL_BLUE,
-        label = "CPU ($(res.nthreads) threads, F64)",
-        xlabel = "Number of 3D Dynamic Rays N",
-        ylabel = "Throughput [rays / s]",
-        title = "(b) Throughput vs. Ray Count",
-        titlefontsize = 11,
-        legend = :bottomright, framestyle = :box,
-        top_margin = 4Plots.mm,
+        marker = :circle, lw = 2.0, color = PAL_BLUE,
+        label = "CPU ($(res.nthreads)T, F64)",
+        xlabel = raw"Number of 3D Dynamic Rays $N$",
+        ylabel = "Throughput [rays/s]",
+        ylims = (1.5e5, 6e7),
+        title = "Free-Space Ray-Fan Throughput\n$(sub)",
+        legend = :bottomright, legend_columns = 2,
+        size = A4_FIG_SIZE, A4_STYLE...,
+        legendfontsize = 7, top_margin = 5Plots.mm,
     )
-    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_gpu_f64; marker = :square, lw = 2.2, color = PAL_AMBER,
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_gpu_f64; marker = :square, lw = 2.0, color = PAL_AMBER,
           label = "Custom CUDA F64")
-    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_deq_f64; marker = :diamond, lw = 2.2, color = PAL_TEAL,
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_deq_f64; marker = :diamond, lw = 2.0, color = PAL_TEAL,
           label = "DiffEqGPU F64")
-    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_gpu_f32; marker = :square, lw = 1.8, ls = :dash,
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_gpu_f32; marker = :square, lw = 1.6, ls = :dash,
           color = PAL_AMBER, markercolor = :white, markerstrokecolor = PAL_AMBER,
           label = "Custom CUDA F32")
-    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_deq_f32; marker = :diamond, lw = 1.8, ls = :dash,
+    plot!(p2, res.gpu_counts, res.gpu_counts ./ res.t_deq_f32; marker = :diamond, lw = 1.6, ls = :dash,
           color = PAL_TEAL, markercolor = :white, markerstrokecolor = PAL_TEAL,
           label = "DiffEqGPU F32")
+    savefig(p2, "$(prefix)_throughput.pdf")
 
-    p = plot(
-        p1, p2;
-        layout = (1, 2), size = (1100, 470),
-        plot_title = "Free-Space Ray Tracing Scaling (g=$(res.g) s⁻¹, No Callbacks) — $(res.dev_name)",
-        plot_titlefontsize = 11,
-        margin = 5Plots.mm,
-    )
-    savefig(p, savepath)
-    return p
+    return (p1, p2)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__()
@@ -1924,7 +1944,7 @@ if abspath(PROGRAM_FILE) == @__FILE__()
     if (show_all || flags.recompute_free || flags.recompute_free_strong) && !isnothing(free_strong)
         p_free_spd = plot_strong_scaling(
             free_strong;
-            title = "Free-Space Eigenray Strong Scaling (8 cores / 16 threads)",
+            title = "Free-Space Strong Scaling (8 cores / 16 threads)",
             savepath = "free_space_speedup.pdf",
         )
         display(p_free_spd)
@@ -1934,7 +1954,7 @@ if abspath(PROGRAM_FILE) == @__FILE__()
             free_scaling;
             gpu_f64 = free_gpu_f64,
             gpu_f32 = free_gpu_f32,
-            title = "Free-Space Eigenray Grid-Density Scaling: CPU vs GPU",
+            title = "Free-Space Grid Scaling: CPU vs. GPU",
             savepath = "free_space_scaling.pdf",
         )
         display(p_free)
@@ -1942,50 +1962,38 @@ if abspath(PROGRAM_FILE) == @__FILE__()
     if (show_all || flags.recompute_lloyd) && !isnothing(lloyd_strong)
         p_lloyd = plot_strong_scaling(
             lloyd_strong;
-            title = "Lloyd's Mirror Eigenray Strong Scaling (8 cores / 16 threads)",
+            title = "Lloyd's Mirror Strong Scaling (8 cores / 16 threads)",
             savepath = "lloyds_mirror_speedup.pdf",
         )
         display(p_lloyd)
     end
     if (show_all || flags.recompute_weak) && !isnothing(waveguide_weak)
-        p_wg_weak = plot_weak_scaling(
-            waveguide_weak;
-            title = "Waveguide Eigenray Weak Scaling (8 cores / 16 threads)",
-            savepath = "waveguide_weak_scaling.pdf",
-        )
-        display(p_wg_weak)
+        for p in plot_weak_scaling(waveguide_weak; title = "Waveguide Weak Scaling", prefix = "waveguide_weak_scaling")
+            display(p)
+        end
     end
     if (show_all || flags.recompute_weak) && !isnothing(lloyd_weak)
-        p_lloyd_weak = plot_weak_scaling(
-            lloyd_weak;
-            title = "Lloyd's Mirror Eigenray Weak Scaling (8 cores / 16 threads)",
-            savepath = "lloyds_mirror_weak_scaling.pdf",
-        )
-        display(p_lloyd_weak)
+        for p in plot_weak_scaling(lloyd_weak; title = "Lloyd's Mirror Weak Scaling", prefix = "lloyds_mirror_weak_scaling")
+            display(p)
+        end
     end
     if (show_all || flags.recompute_weak) && !isnothing(free_weak)
-        p_free_weak = plot_weak_scaling(
-            free_weak;
-            title = "Free-Space Eigenray Weak Scaling (8 cores / 16 threads)",
-            savepath = "free_space_weak_scaling.pdf",
-        )
-        display(p_free_weak)
+        for p in plot_weak_scaling(free_weak; title = "Free-Space Weak Scaling", prefix = "free_space_weak_scaling")
+            display(p)
+        end
     end
     if (show_all || flags.recompute_fan) && !isnothing(fan_strong)
         p_fan_strong = plot_strong_scaling(
             fan_strong;
-            title = "Single-Source Ray-Fan Strong Scaling ($(fan_strong.n_rays) rays, 8 cores / 16 threads)",
+            title = "Ray-Fan Strong Scaling ($(fan_strong.n_rays) rays, 8C / 16T)",
             savepath = "fan_strong_scaling.pdf",
         )
         display(p_fan_strong)
     end
     if (show_all || flags.recompute_fan) && !isnothing(fan_weak)
-        p_fan_weak = plot_weak_scaling(
-            fan_weak;
-            title = "Single-Source Ray-Fan Weak Scaling ($(fan_weak.n_rays_per_thread) rays/thread, 8 cores / 16 threads)",
-            savepath = "fan_weak_scaling.pdf",
-        )
-        display(p_fan_weak)
+        for p in plot_weak_scaling(fan_weak; title = "Ray-Fan Weak Scaling", prefix = "fan_weak_scaling")
+            display(p)
+        end
     end
     if (show_all || flags.recompute_profile) && !isnothing(cpu_profile)
         for p in plot_cpu_profile(cpu_profile; prefix = "cpu_profile")
@@ -1998,7 +2006,8 @@ if abspath(PROGRAM_FILE) == @__FILE__()
         end
     end
     if (show_all || flags.recompute_diffeqgpu) && !isnothing(diffeqgpu_scaling)
-        p_deq = plot_free_space_ray_fan_scaling(diffeqgpu_scaling; savepath = "free_space_ray_fan_scaling.pdf")
-        display(p_deq)
+        for p in plot_free_space_ray_fan_scaling(diffeqgpu_scaling; prefix = "free_space_ray_fan")
+            display(p)
+        end
     end
 end

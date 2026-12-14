@@ -41,6 +41,19 @@ function compute_tl_diff(
     return (; TL_exact, TL_gpu, dTL, abs_dTL, log_dTL, valid, stats)
 end
 
+# LaTeX A4 11pt article figure styling (\documentclass[a4paper,11pt,twoside,pdftex]{article})
+const A4_FIG_SIZE     = (480, 315)
+const A4_HEATMAP_SIZE = (480, 295)
+const A4_STYLE = (;
+    fontfamily     = "Computer Modern",
+    titlefontsize  = 10,
+    guidefontsize  = 10,
+    tickfontsize   = 9,
+    legendfontsize = 8,
+    framestyle     = :box,
+    margin         = 4Plots.mm,
+)
+
 function _sub_heatmap(
     r, z, Z;
     z_s::Real,
@@ -58,18 +71,17 @@ function _sub_heatmap(
         widen = false,
         clims = clims,
         color = cmap,
-        xlabel = show_xlabel ? "Range [m]" : "",
-        ylabel = show_ylabel ? "Depth [m]" : "",
-        colorbar_title = colorbar_title,
+        xlabel = show_xlabel ? raw"Range $r$ [m]" : "",
+        ylabel = show_ylabel ? raw"Depth $z$ [m]" : "",
+        colorbar_title = "\n" * colorbar_title,
+        colorbar_titlefontsize = 9,
+        colorbar_tickfontsize = 8,
         title = title,
-        titlefontsize = 10,
-        tickfontsize = 9,
-        guidefontsize = 10,
-        framestyle = :box,
         xlims = (first(r), last(r)),
         ylims = (0.0, maximum(z)),
-        margin = 3Plots.mm,
-        right_margin = 6Plots.mm,
+        size = A4_HEATMAP_SIZE,
+        A4_STYLE...,
+        right_margin = 12Plots.mm,
     )
     if show_surface
         hline!(p, [0.0]; color = :dodgerblue, lw = 1.5, ls = :dash, label = false)
@@ -83,9 +95,11 @@ function _sub_heatmap(
 end
 
 """
-2×2 TL comparison and difference figure:
-  (a) Analytical TL [dB]           (b) GPU Eigenray TL [dB]
-  (c) Signed ΔTL = GPU − Exact     (d) log₁₀(|ΔTL|) [dB]
+Standalone A4 TL comparison and difference figures (split from 2×2):
+  1. `<prefix>_analytical.pdf`   — Analytical TL [dB]
+  2. `<prefix>_gpu.pdf`          — GPU Eigenray TL [dB]
+  3. `<prefix>_signed_diff.pdf`  — Signed ΔTL = GPU − Exact [dB]
+  4. `<prefix>_log_abs_diff.pdf` — log₁₀(|ΔTL|) [dB]
 """
 function plot_tl_comparison_2d(
     r, z, diff;
@@ -95,7 +109,7 @@ function plot_tl_comparison_2d(
     clims_tl::Tuple{Real, Real} = (30, 90),
     diff_lim::Real = 1e-3,
     log_clims::Tuple{Real, Real} = (-12, 0),
-    savepath::Union{Nothing, AbstractString} = nothing,
+    prefix::Union{Nothing, AbstractString} = nothing,
 )
     s = diff.stats
     tl_cmap = cgrad(:viridis, rev = true)
@@ -103,102 +117,127 @@ function plot_tl_comparison_2d(
     p1 = _sub_heatmap(
         r, z, diff.TL_exact;
         z_s = z_s, clims = clims_tl, cmap = tl_cmap,
-        colorbar_title = "TL [dB]", show_xlabel = false, show_ylabel = true,
-        show_surface = show_surface, title = "(a) $label — Analytical TL",
+        colorbar_title = "TL [dB]",
+        show_surface = show_surface,
+        title = "$label — Analytical TL",
     )
     p2 = _sub_heatmap(
         r, z, diff.TL_gpu;
         z_s = z_s, clims = clims_tl, cmap = tl_cmap,
-        colorbar_title = "TL [dB]", show_xlabel = false, show_ylabel = false,
-        show_surface = show_surface, title = "(b) $label — GPU Eigenray TL",
-    )
-    p3 = _sub_heatmap(
-        r, z, diff.dTL;
-        z_s = z_s, clims = (-diff_lim, diff_lim), cmap = :RdBu,
-        colorbar_title = "ΔTL [dB]", show_xlabel = true, show_ylabel = true,
+        colorbar_title = "TL [dB]",
         show_surface = show_surface,
-        title = "(c) ΔTL = GPU − Analytical (RMSE = $(@sprintf("%.2e", s.rmse_db)) dB)",
+        title = "$label — GPU Eigenray TL",
+    )
+    # Rescale signed ΔTL to O(1) so colorbar ticks stay compact and never overlap the colorbar title
+    exp10 = (isfinite(diff_lim) && diff_lim > 0) ? floor(Int, log10(diff_lim)) : 0
+    if exp10 <= -2 || exp10 >= 3
+        scale    = 10.0^(-exp10)
+        dTL_plot = diff.dTL .* scale
+        d_clims  = (-diff_lim * scale, diff_lim * scale)
+        d_cb     = "\n\$\\Delta\$TL [\$10^{$(exp10)}\$ dB]"
+    else
+        dTL_plot = diff.dTL
+        d_clims  = (-diff_lim, diff_lim)
+        d_cb     = "\n" * raw"$\Delta$TL [dB]"
+    end
+    p3 = _sub_heatmap(
+        r, z, dTL_plot;
+        z_s = z_s, clims = d_clims, cmap = :RdBu,
+        colorbar_title = d_cb,
+        show_surface = show_surface,
+        title = "$label — \$\\Delta\$TL (RMSE = $(@sprintf("%.2e", s.rmse_db)) dB)",
     )
     p4 = _sub_heatmap(
         r, z, diff.log_dTL;
         z_s = z_s, clims = log_clims, cmap = :magma,
-        colorbar_title = "log₁₀|ΔTL|", show_xlabel = true, show_ylabel = false,
+        colorbar_title = raw"$\log_{10}|\Delta\mathrm{TL}|$",
         show_surface = show_surface,
-        title = "(d) log₁₀(|ΔTL|) (Med = $(@sprintf("%.2e", s.median_db)) dB)",
+        title = "$label — \$\\log_{10}|\\Delta\\mathrm{TL}|\$ (Med = $(@sprintf("%.2e", s.median_db)) dB)",
     )
 
-    p = plot(p1, p2, p3, p4; layout = (2, 2), size = (1140, 580))
-    !isnothing(savepath) && savefig(p, savepath)
-    return p
+    if !isnothing(prefix)
+        savefig(p1, "$(prefix)_analytical.pdf")
+        savefig(p2, "$(prefix)_gpu.pdf")
+        savefig(p3, "$(prefix)_signed_diff.pdf")
+        savefig(p4, "$(prefix)_log_abs_diff.pdf")
+    end
+    return (p1, p2, p3, p4)
 end
 
 """
-2×2 1D slice comparison:
-  (a) Range slice TL overlay (Free & Semi-Bounded)
-  (b) Depth profile TL overlay (Free & Semi-Bounded)
-  (c) |ΔTL| vs. Range (log scale)
-  (d) |ΔTL| vs. Depth (log scale)
+Standalone A4 1D slice comparison figures (split from 2×2):
+  1. `<prefix>_range_tl.pdf`  — Range slice TL overlay (Free & Semi-Bounded)
+  2. `<prefix>_depth_tl.pdf`  — Depth profile TL overlay (Free & Semi-Bounded)
+  3. `<prefix>_range_err.pdf` — |ΔTL| vs. Range (log scale)
+  4. `<prefix>_depth_err.pdf` — |ΔTL| vs. Depth (log scale)
 """
 function plot_tl_diff_slices(
     r, z, df, ds;
     z_slice::Real = 30.0,
     r_slice::Real = 1000.0,
     ylims_tl::Tuple{Real, Real} = (30, 95),
-    savepath::Union{Nothing, AbstractString} = nothing,
+    prefix::Union{Nothing, AbstractString} = nothing,
 )
     iz = argmin(abs.(z .- z_slice))
     ir = argmin(abs.(r .- r_slice))
     pos(v) = map(x -> isfinite(x) ? max(x, 1e-16) : NaN, v)
 
+    z_str = @sprintf("%.1f", z[iz])
+    r_str = @sprintf("%.0f", r[ir])
+
     p1 = plot(
         r, df.TL_exact[iz, :];
         lw = 2.0, color = :black, ls = :dash, label = "Free (Analytical)",
-        xlabel = "Range [m]", ylabel = "TL [dB]",
-        title = "(a) TL Range Slice (z = $(round(z[iz]; digits=1)) m)",
-        titlefontsize = 10, tickfontsize = 9, guidefontsize = 10,
-        yflip = true, ylims = ylims_tl, framestyle = :box,
-        legend = :topright, margin = 3Plots.mm,
+        xlabel = raw"Range $r$ [m]", ylabel = "TL [dB]",
+        title = "TL Range Slice (\$z = $(z_str)\$ m)",
+        yflip = true, ylims = ylims_tl,
+        legend = :topright,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
-    plot!(p1, r, df.TL_gpu[iz, :];    lw = 1.4, color = :steelblue, label = "Free (GPU)")
+    plot!(p1, r, df.TL_gpu[iz, :];    lw = 1.4, color = colorant"#1B4F72", label = "Free (GPU)")
     plot!(p1, r, ds.TL_exact[iz, :];  lw = 2.0, color = :gray40, ls = :dot, label = "Semi (Analytical)")
-    plot!(p1, r, ds.TL_gpu[iz, :];    lw = 1.4, color = :crimson, alpha = 0.85, label = "Semi (GPU)")
+    plot!(p1, r, ds.TL_gpu[iz, :];    lw = 1.4, color = colorant"#D94F3D", alpha = 0.85, label = "Semi (GPU)")
 
     p2 = plot(
         df.TL_exact[:, ir], z;
         lw = 2.0, color = :black, ls = :dash, label = "Free (Analytical)",
-        xlabel = "TL [dB]", ylabel = "Depth [m]",
-        title = "(b) TL Depth Profile (r = $(round(r[ir]; digits=0)) m)",
-        titlefontsize = 10, tickfontsize = 9, guidefontsize = 10,
+        xlabel = "TL [dB]", ylabel = raw"Depth $z$ [m]",
+        title = "TL Depth Profile (\$r = $(r_str)\$ m)",
         yflip = true, xflip = true, xlims = ylims_tl, ylims = (0, maximum(z)),
-        framestyle = :box, legend = :bottomleft, margin = 3Plots.mm,
+        legend = :bottomleft,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
-    plot!(p2, df.TL_gpu[:, ir],   z; lw = 1.4, color = :steelblue, label = "Free (GPU)")
+    plot!(p2, df.TL_gpu[:, ir],   z; lw = 1.4, color = colorant"#1B4F72", label = "Free (GPU)")
     plot!(p2, ds.TL_exact[:, ir], z; lw = 2.0, color = :gray40, ls = :dot, label = "Semi (Analytical)")
-    plot!(p2, ds.TL_gpu[:, ir],   z; lw = 1.4, color = :crimson, alpha = 0.85, label = "Semi (GPU)")
+    plot!(p2, ds.TL_gpu[:, ir],   z; lw = 1.4, color = colorant"#D94F3D", alpha = 0.85, label = "Semi (GPU)")
 
     p3 = plot(
         r, pos(df.abs_dTL[iz, :]);
-        yscale = :log10, lw = 1.6, color = :steelblue, label = "Free-Space",
-        xlabel = "Range [m]", ylabel = "|ΔTL| [dB]",
-        title = "(c) |ΔTL| vs. Range (z = $(round(z[iz]; digits=1)) m)",
-        titlefontsize = 10, tickfontsize = 9, guidefontsize = 10,
-        framestyle = :box, legend = :topright, margin = 3Plots.mm,
+        yscale = :log10, lw = 1.6, color = colorant"#1B4F72", label = "Free-Space",
+        xlabel = raw"Range $r$ [m]", ylabel = raw"$|\Delta\mathrm{TL}|$ [dB]",
+        title = raw"$|\Delta\mathrm{TL}|$ vs. Range ($z = " * z_str * raw"$ m)",
+        legend = :topright,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
-    plot!(p3, r, pos(ds.abs_dTL[iz, :]); lw = 1.6, color = :crimson, label = "Semi-Bounded")
+    plot!(p3, r, pos(ds.abs_dTL[iz, :]); lw = 1.6, color = colorant"#D94F3D", label = "Semi-Bounded")
 
     p4 = plot(
         z, pos(df.abs_dTL[:, ir]);
-        yscale = :log10, lw = 1.6, color = :steelblue, label = "Free-Space",
-        xlabel = "Depth [m]", ylabel = "|ΔTL| [dB]",
-        title = "(d) |ΔTL| vs. Depth (r = $(round(r[ir]; digits=0)) m)",
-        titlefontsize = 10, tickfontsize = 9, guidefontsize = 10,
-        framestyle = :box, legend = :topright, margin = 3Plots.mm,
+        yscale = :log10, lw = 1.6, color = colorant"#1B4F72", label = "Free-Space",
+        xlabel = raw"Depth $z$ [m]", ylabel = raw"$|\Delta\mathrm{TL}|$ [dB]",
+        title = raw"$|\Delta\mathrm{TL}|$ vs. Depth ($r = " * r_str * raw"$ m)",
+        legend = :topright,
+        size = A4_FIG_SIZE, A4_STYLE...,
     )
-    plot!(p4, z, pos(ds.abs_dTL[:, ir]); lw = 1.6, color = :crimson, label = "Semi-Bounded")
+    plot!(p4, z, pos(ds.abs_dTL[:, ir]); lw = 1.6, color = colorant"#D94F3D", label = "Semi-Bounded")
 
-    p = plot(p1, p2, p3, p4; layout = (2, 2), size = (1100, 660))
-    !isnothing(savepath) && savefig(p, savepath)
-    return p
+    if !isnothing(prefix)
+        savefig(p1, "$(prefix)_range_tl.pdf")
+        savefig(p2, "$(prefix)_depth_tl.pdf")
+        savefig(p3, "$(prefix)_range_err.pdf")
+        savefig(p4, "$(prefix)_depth_err.pdf")
+    end
+    return (p1, p2, p3, p4)
 end
 
 # -------------------------------------------------------------------------
@@ -249,24 +288,24 @@ function main()
     @printf("Semi-Bounded  | %.3fs | rays ok=%d/%d | RMSE=%.2e dB | Med=%.2e dB | Max=%.2e dB\n\n",
         t_semi, ds.stats.n_valid, ds.stats.n_total, ds.stats.rmse_db, ds.stats.median_db, ds.stats.max_db)
 
-    p_free = plot_tl_comparison_2d(
+    ps_free = plot_tl_comparison_2d(
         r, z, df;
         z_s = z_s, label = "Free-Space", show_surface = false,
-        diff_lim = 1e-4, savepath = "tl_diff_free.pdf",
+        diff_lim = 1e-4, prefix = "tl_diff_free",
     )
-    p_semi = plot_tl_comparison_2d(
+    ps_semi = plot_tl_comparison_2d(
         r, z, ds;
         z_s = z_s, label = "Semi-Bounded", show_surface = true,
-        diff_lim = 1e-2, savepath = "tl_diff_semibounded.pdf",
+        diff_lim = 1e-2, prefix = "tl_diff_semibounded",
     )
-    p_slices = plot_tl_diff_slices(
+    ps_slices = plot_tl_diff_slices(
         r, z, df, ds;
-        z_slice = 30.0, r_slice = 1000.0, savepath = "tl_diff_slices.pdf",
+        z_slice = 30.0, r_slice = 1000.0, prefix = "tl_diff_slices",
     )
 
-    display(p_free)
-    display(p_semi)
-    display(p_slices)
+    for p in (ps_free..., ps_semi..., ps_slices...)
+        display(p)
+    end
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__()

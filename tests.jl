@@ -6,6 +6,24 @@ using LinearAlgebra
 include("analytical_solutions.jl")
 using Statistics
 using Plots
+
+# LaTeX A4 11pt article figure styling (\documentclass[a4paper,11pt,twoside,pdftex]{article})
+const A4_FIG_SIZE     = (480, 315)
+const A4_HEATMAP_SIZE = (480, 295)
+const A4_STYLE = (;
+    fontfamily     = "Computer Modern",
+    titlefontsize  = 10,
+    guidefontsize  = 10,
+    tickfontsize   = 9,
+    legendfontsize = 8,
+    framestyle     = :box,
+    margin         = 4Plots.mm,
+)
+const PAL_BLUE  = colorant"#1B4F72"
+const PAL_AMBER = colorant"#E67E22"
+const PAL_TEAL  = colorant"#16A085"
+const PAL_CORAL = colorant"#D94F3D"
+const PAL_GRAY  = colorant"#5D6D7E"
 function make_grid(
     dims::Tuple{Int, Int},
     spacing::Tuple{Real, Real};
@@ -102,7 +120,7 @@ function compare_field(
     z_s::Union{Nothing, Real} = nothing,
     clims::Tuple{Real, Real} = (30, 90),
     err_clims::Union{Nothing, Tuple{Real, Real}} = nothing,
-    savepath::Union{Nothing, AbstractString} = nothing,
+    prefix::Union{Nothing, AbstractString} = nothing,
 )
     TL_exact = -20.0 .* log10.(4π .* abs.(u_exact))
     TL_ray   = -20.0 .* log10.(4π .* abs.(u_ray))
@@ -125,7 +143,7 @@ function compare_field(
         med_tl_err, max_tl_err = NaN, NaN
     end
 
-# Autoscale to the measured error so sub-dB differences are visible.
+    # Autoscale to the measured error so sub-dB differences are visible.
     error_clims = isnothing(err_clims) ?
         (0.0, isfinite(max_tl_err) && max_tl_err > 0 ? max_tl_err : eps(Float64)) :
         err_clims
@@ -137,11 +155,11 @@ function compare_field(
         scale       = 10.0^(-exp10)
         tl_err_plot = TL_err .* scale
         clims_plot  = (error_clims[1] * scale, error_clims[2] * scale)
-        cb_title    = "|ΔTL| [1e$exp10 dB]"
+        cb_title    = "\n\$|\\Delta\\mathrm{TL}|\$ [\$10^{$(exp10)}\$ dB]"
     else
         tl_err_plot = TL_err
         clims_plot  = error_clims
-        cb_title    = "|ΔTL| [dB]"
+        cb_title    = "\n" * raw"$|\Delta\mathrm{TL}|$ [dB]"
     end
     println("=== $name ===")
     println("  Complex pressure rel L2 error : ", rel_l2)
@@ -149,31 +167,30 @@ function compare_field(
     println("  TL median |ΔTL| [dB]          : ", med_tl_err)
     println("  TL max    |ΔTL| [dB]          : ", max_tl_err)
 
-    p_ex = plot_tl(r, z, TL_exact; clims = clims, z_s = z_s)
-    title!(p_ex, "$name — Analytical")
+    p_ex = plot_tl(r, z, TL_exact; clims = clims, z_s = z_s, title = "$name — Analytical TL")
+    p_ray = plot_tl(r, z, TL_ray; clims = clims, z_s = z_s, title = "$name — Eigenray TL")
 
-    p_ray = plot_tl(r, z, TL_ray; clims = clims, z_s = z_s)
-    title!(p_ray, "$name — Eigenray")
-
-p_err = heatmap(
+    p_err = heatmap(
         r, z, tl_err_plot;
         yflip = true,
+        widen = false,
         clims = clims_plot,
         color = :inferno,
-        xlabel = "Range [m]",
-        ylabel = "Depth [m]",
+        xlabel = raw"Range $r$ [m]",
+        ylabel = raw"Depth $z$ [m]",
         colorbar_title = cb_title,
-        title = "$name — |TL_ray - TL_exact|",
-        framestyle = :box,
-        tickfontsize = 10,
-        guidefontsize = 11,
-        margin = 4Plots.mm,
-        right_margin = 8Plots.mm,
+        colorbar_titlefontsize = 9,
+        colorbar_tickfontsize = 8,
+        title = "$name — \$|\\Delta\\mathrm{TL}|\$",
+        size = A4_HEATMAP_SIZE,
+        A4_STYLE...,
+        right_margin = 10Plots.mm,
     )
 
-    p_all = plot(p_ex, p_ray, p_err; layout = (3, 1), size = (700, 950))
-    if !isnothing(savepath)
-        savefig(p_all, savepath)
+    if !isnothing(prefix)
+        savefig(p_ex,  "$(prefix)_analytical.pdf")
+        savefig(p_ray, "$(prefix)_eigenray.pdf")
+        savefig(p_err, "$(prefix)_error.pdf")
     end
 
     stats = (
@@ -185,7 +202,7 @@ p_err = heatmap(
         u_ray = u_ray,
         TL_err = TL_err,
     )
-    return p_all, stats
+    return (p_ex, p_ray, p_err), stats
 end
 
 function compare_free_and_semibounded(
@@ -209,9 +226,10 @@ function compare_free_and_semibounded(
     )
     u_free_exact = free_point_source_u(r, z, z_s, omega, c_0)
     u_free_ray   = eigenray_field_u(r, z, z_s, omega, env_free; n_theta = n_theta)
-    p_free, stats_free = compare_field(
-        "Free Point Source", r, z, u_free_exact, u_free_ray;
+    ps_free, stats_free = compare_field(
+        "Free-Space", r, z, u_free_exact, u_free_ray;
         z_s = z_s, clims = clims,
+        prefix = show_plots ? "point_source_free" : nothing,
     )
 
     env_semi = Environment(
@@ -223,21 +241,21 @@ function compare_free_and_semibounded(
     )
     u_semi_exact = sembounded_point_source_u(r, z, z_s, omega, c_0)
     u_semi_ray   = eigenray_field_u(r, z, z_s, omega, env_semi; n_theta = n_theta)
-    p_semi, stats_semi = compare_field(
-        "Semibounded (Lloyd's Mirror)", r, z, u_semi_exact, u_semi_ray;
+    ps_semi, stats_semi = compare_field(
+        "Lloyd's Mirror", r, z, u_semi_exact, u_semi_ray;
         z_s = z_s, clims = clims,
+        prefix = show_plots ? "point_source_Lloyd" : nothing,
     )
 
     if show_plots
-        display(p_free)
-        savefig(p_free, "point_source_free.pdf")
-        display(p_semi)
-        savefig(p_semi, "point_source_Lloyd.pdf")
+        for p in (ps_free..., ps_semi...)
+            display(p)
+        end
     end
 
     return (
-        free = (plot = p_free, stats = stats_free),
-        semibounded = (plot = p_semi, stats = stats_semi),
+        free = (plots = ps_free, stats = stats_free),
+        semibounded = (plots = ps_semi, stats = stats_semi),
     )
 end
 
@@ -250,10 +268,11 @@ function plot_dt_vs_x(prob; reltol = 1e-10, abstol = 1e-12,
     dt = diff(s.t)         # step sizes (length N-1)
 
     p = plot(x, dt;
-             marker = :circle, ms = 3, lw = 1.5,
-             xlabel = "x (m)", ylabel = "time step dt (s)",
+             marker = :circle, ms = 2.8, lw = 1.6, color = PAL_BLUE,
+             xlabel = raw"Range $x$ [m]", ylabel = raw"Time step $\Delta t$ [s]",
              yscale = logscale ? :log10 : :identity,
-             legend = false, title = "Adaptive time step vs. x", dpi = 600)
+             legend = false, title = raw"Adaptive Time Step vs. Range $x$",
+             size = A4_FIG_SIZE, A4_STYLE...)
 
     isnothing(savepath) || savefig(p, savepath)
     return p
@@ -274,11 +293,11 @@ function plot_err_vs_time(prob; reltol = 1e-10, abstol = 1e-12,
            for k in 2:length(s.t)]
 
     p = plot(ts, max.(err, eps());
-             marker = :circle, ms = 3, lw = 1.5,
-             xlabel = "travel time t (s)", ylabel = "position error (m)",
+             marker = :circle, ms = 2.8, lw = 1.6, color = PAL_BLUE,
+             xlabel = raw"Travel time $t$ [s]", ylabel = "Position error [m]",
              yscale = logscale ? :log10 : :identity, legend = false,
-             title = "Position error vs. time ($(nameof(typeof(model))), reltol = $reltol)",
-             dpi = 600)
+             title = "Position Error vs. Time\n($(nameof(typeof(model))), reltol = $reltol)",
+             size = A4_FIG_SIZE, A4_STYLE..., top_margin = 5Plots.mm)
 
     isnothing(savepath) || savefig(p, savepath)
     return p
@@ -359,10 +378,12 @@ function plot_eigenrays(
     end
     sort!(sel; by = i -> eigs[i][2])   # draw/color in order of arrival time
 
-    p = plot(xlabel = "Range [m]", ylabel = "Depth [m]", yflip = true,
+    ray_colors = [PAL_BLUE, PAL_AMBER, PAL_TEAL, PAL_CORAL, PAL_GRAY]
+    p = plot(; xlabel = raw"Range $r$ [m]", ylabel = raw"Depth $z$ [m]", yflip = true,
              title = "Eigenrays (showing $(length(sel)) of $n_found)",
-             framestyle = :box, legend = :outerright,
-             right_margin = 4Plots.mm)
+             legend = :outerright,
+             size = (500, 315), A4_STYLE...,
+             right_margin = 5Plots.mm)
 
     for (k, i) in enumerate(sel)
         theta, t_arr, _ = eigs[i]
@@ -373,15 +394,15 @@ function plot_eigenrays(
                      reltol = reltol, abstol = abstol)
 
         plot!(p, sol[1, :], sol[3, :];
-              lw = 2, color = k)
+              lw = 2, color = ray_colors[mod1(k, length(ray_colors))], label = "Ray $k")
     end
 
-    isnothing(z_top) || hline!(p, [z_top]; color = :black, lw = 2, label = false)
-    isnothing(z_bot) || hline!(p, [z_bot]; color = :black, lw = 2, label = false)
+    isnothing(z_top) || hline!(p, [z_top]; color = :black, lw = 1.8, label = false)
+    isnothing(z_bot) || hline!(p, [z_bot]; color = :black, lw = 1.8, label = false)
 
-    scatter!(p, [0.0], [z_s]; marker = :star5, ms = 10, color = :red,
-             label = "Source")
-    scatter!(p, [r1], [z1]; marker = :diamond, ms = 8, color = :black,
+    scatter!(p, [0.0], [z_s]; marker = :star5, ms = 9, color = :red,
+             markerstrokecolor = :black, label = "Source")
+    scatter!(p, [r1], [z1]; marker = :diamond, ms = 7, color = :black,
              label = "Receiver")
 
     isnothing(savepath) || savefig(p, savepath)
@@ -487,37 +508,40 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     cb_label = "Intensity [dB rel. free space]"
 
     p1 = plot(sol[1, 2:end], sol[3, 2:end];
-            line_z = dB_1, lw = 3, yflip = true,
+            line_z = dB_1, lw = 2.6, yflip = true,
             clims = clims_dB, color = :viridis,
             colorbar = true,
-            colorbar_title = "\n" * cb_label,      
-            colorbar_titlefontsize = 10,
-            colorbar_tickfontsize = 9,
-            xlabel = "x (m)", ylabel = "depth (m)",
-            title = "Single Ray", legend = false, dpi = 600,
-            right_margin = 14Plots.mm)
-    hline!(p1, [H], color = :black, lw = 2)
+            colorbar_title = "\n" * cb_label,
+            colorbar_titlefontsize = 9,
+            colorbar_tickfontsize = 8,
+            xlabel = raw"Range $x$ [m]", ylabel = raw"Depth $z$ [m]",
+            title = "Single Ray", legend = false,
+            size = (480, 305), A4_STYLE...,
+            right_margin = 13Plots.mm)
+    hline!(p1, [H], color = :black, lw = 1.8)
     savefig(p1, "ray.pdf")
+    display(p1)
 
-    p1b = plot_dt_vs_x(prob_A; savepath = "dt_vs_x.png")
+    p1b = plot_dt_vs_x(prob_A; savepath = "dt_vs_x.pdf")
     display(p1b)
 
-    p2 = plot(xlabel = "x (m)", ylabel = "depth (m)", yflip = true,
-            legend = false, title = "Ensemble Ray Fan ($n_rays rays)", dpi = 600,
+    p2 = plot(; xlabel = raw"Range $x$ [m]", ylabel = raw"Depth $z$ [m]", yflip = true,
+            legend = false, title = "Ensemble Ray Fan ($n_rays rays)",
             clims = clims_dB, colorbar = true,
             colorbar_title = "\n" * cb_label,
-            colorbar_titlefontsize = 10,
-            colorbar_tickfontsize = 9,
-            right_margin = 14Plots.mm)
+            colorbar_titlefontsize = 9,
+            colorbar_tickfontsize = 8,
+            size = (480, 305), A4_STYLE...,
+            right_margin = 13Plots.mm)
 
     for i in eachindex(ens_x)
         plot!(p2, ens_x[i], ens_z[i];
             line_z = ens_dB[i], lw = 1.5,
             clims = clims_dB, color = :viridis)
     end
-    hline!(p2, [H], color = :black, lw = 2)
+    hline!(p2, [H], color = :black, lw = 1.8)
     savefig(p2, "rays.pdf")
-    display(plot(p1, p2, layout = (2, 1), size = (800, 700)))
+    display(p2)
 
     println("3. tolerance sweep (t = $t_check s)")
     tols      = [1e-2, 1e-4, 1e-6, 1e-8]
@@ -530,15 +554,17 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
 
     p3 = plot(tols, max.(circ_errs, eps());
             xscale = :log10, yscale = :log10,
-            marker = :circle, lw = 2, label = "position error",
-            xlabel = "reltol",
-            ylabel = "position error at t = $t_check s (m)",
-            title  = "Position error vs. solver tolerance",
+            marker = :circle, lw = 2, color = PAL_BLUE, label = "Position error",
+            xlabel = "Relative tolerance (reltol)",
+            ylabel = "Position error at \$t = $(t_check)\$ s [m]",
+            title  = "Position Error vs. Solver Tolerance",
             xflip  = true,
-            legend = :topright)
+            legend = :topright,
+            size = A4_FIG_SIZE, A4_STYLE...)
 
     plot!(p3, tols, circ_errs[1] .* (tols ./ tols[1]);
-        ls = :dash, color = :gray, label = "proportional to tol")
+        ls = :dash, lw = 1.6, color = PAL_GRAY, label = "Proportional to tol")
+    savefig(p3, "tol_sweep.pdf")
     display(p3)
 
     # ------ Eikonal residual vs. ray parameter (time) ------
@@ -550,18 +576,20 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     res_rel = eik_rel.(sol.u)
 
     p4 = plot(sol.t, max.(res_rel, eps());      # floor so zeros don't break the log axis
-            yscale = :log10, lw = 2, label = "relative: ||p|c - 1|",
-            xlabel = "ray parameter t (s)",
-            ylabel = "eikonal residual",
-            title  = "Eikonal residual: ||grad phi| - n(x)|",
-            legend = :bottomright)
+            yscale = :log10, lw = 2, color = PAL_BLUE, label = raw"Relative: $||p|c - 1|$",
+            xlabel = raw"Ray parameter $t$ [s]",
+            ylabel = "Eikonal residual",
+            title  = raw"Eikonal Residual: $||\nabla\phi| - n(x)|$",
+            legend = :bottomright,
+            size = A4_FIG_SIZE, A4_STYLE...)
     plot!(p4, sol.t, max.(res_abs, eps());
-        lw = 2, ls = :dash, label = "absolute: ||p| - n|")
+        lw = 2, ls = :dash, color = PAL_AMBER, label = raw"Absolute: $||p| - n|$")
+    savefig(p4, "eikonal_residual.pdf")
     display(p4)
 
 
     prob_err = build_ray_problem(env_A, x0, theta, phi, tspan; reflections = false)
-    p5 = plot_err_vs_time(prob_err; savepath = "err_vs_time.png")
+    p5 = plot_err_vs_time(prob_err; savepath = "err_vs_time.pdf")
     display(p5)
 
     p6, eigs = plot_eigenrays(env_A, 150.0, 1500.0, 50.0;

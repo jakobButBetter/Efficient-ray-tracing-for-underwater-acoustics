@@ -34,6 +34,7 @@ function plot_tl(
     clims::Tuple{Real, Real} = (30, 90),
     z_s::Union{Nothing, Real} = nothing,
     cmap = cgrad(:viridis, rev = true),
+    title::AbstractString = "",
     savepath::Union{Nothing, AbstractString} = nothing,
 )
     p = heatmap(
@@ -41,20 +42,28 @@ function plot_tl(
         z,
         TL;
         yflip = true,
+        widen = false,
         clims = clims,
         color = cmap,
-        xlabel = "Range [m]",
-        ylabel = "Depth [m]",
-        colorbar_title = "TL [dB]",
+        xlabel = raw"Range $r$ [m]",
+        ylabel = raw"Depth $z$ [m]",
+        colorbar_title = "\nTL [dB]",
+        title = title,
+        fontfamily = "Computer Modern",
+        titlefontsize = 10,
+        guidefontsize = 10,
+        tickfontsize = 9,
+        colorbar_titlefontsize = 9,
+        colorbar_tickfontsize = 8,
         framestyle = :box,
-        tickfontsize = 10,
-        guidefontsize = 11,
-        size = (650, 350),
+        size = (480, 295),
         margin = 4Plots.mm,
+        right_margin = 10Plots.mm,
     )
 
     if !isnothing(z_s)
-        scatter!(p, [r[1]], [z_s]; color = :red, marker = :star5, markersize = 7, label = false)
+        scatter!(p, [r[1]], [z_s]; color = :red, marker = :star5, markersize = 7,
+                 markerstrokecolor = :black, label = false)
     end
 
     if !isnothing(savepath)
