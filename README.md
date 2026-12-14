@@ -193,7 +193,6 @@ TL_inc = transmission_loss(P_inc; S0 = S0)
 3. **`brent_kernel!`**: refines all brackets in parallel using 6-component kinematic rays,
 4. **`eigenray_pressure_kernel!`**: traces 18-component dynamic rays for converged angles and atomically accumulates coherent and incoherent pressure.
 
-For a deep dive into every line of code and GPU optimization, see [`ray_tracing_gpu_explained.md`](ray_tracing_gpu_explained.md).
 
 ### Loading the Module
 
