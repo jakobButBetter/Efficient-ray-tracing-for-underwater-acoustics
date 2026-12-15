@@ -5,7 +5,7 @@ using ForwardDiff
 using DifferentialEquations
 using LinearAlgebra
 using Roots
-
+const DiffResults = ForwardDiff.DiffResults
 export AbstractSoundSpeed, LinearSoundSpeed, N2LinearSoundSpeed
 export AbstractTopography, AbstractBC, Rigid, PressureRelease
 export Boundary, Domain, Environment
@@ -16,7 +16,7 @@ export reflect_vec, reflect_perturbed_slowness
 export kinematic_reflection_callback, flat_reflection_callback, caustic_callback
 export ray_phase, kinematic_range_stop_callback, range_stop_callback
 export make_callbacks, build_ray_problem
-export trace_fan_kinematic, find_eigenrays_kinematic, find_eigenrays, trace_fan_ensemble
+export trace_fan_kinematic, find_eigenrays_kinematic, find_eigenrays_kinematic!, find_eigenrays, trace_fan_ensemble
 export ray_amplitude, coherent_pressure, incoherent_pressure, transmission_loss
 
 abstract type AbstractSoundSpeed end
@@ -56,6 +56,8 @@ struct LinearSoundSpeed <: AbstractSoundSpeed    # circular arcs
 end
 
 struct N2LinearSoundSpeed <: AbstractSoundSpeed  # parabolas
+    # OPT (Precomputation): Precomputing `inv_c02 = 1/c0^2` and `k = g/c0^3` inside the struct
+    # avoids repeated divisions and `^3` / `^2` calls on every ODE RHS stage.
     c0::Float64
     g::Float64
 end
@@ -98,7 +100,29 @@ end
         0.0, 0.0, h33
     )
 end
+@inline function sound_grad_hess(m::AbstractSoundSpeed, x::SVector{3, T}) where {T}
+    F   = float(T)
+    res = DiffResults.ImmutableDiffResult(zero(F), (zero(SVector{3, F}), zero(SMatrix{3, 3, F})))
+    res = ForwardDiff.hessian!(res, pos -> sound_speed(m, pos), x)
+    return DiffResults.value(res), DiffResults.gradient(res), DiffResults.hessian(res)
+end
+@inline function sound_grad_hess(m::LinearSoundSpeed, x::SVector{3})
+    return m.c0 + m.g * x[3], SVector(0.0, 0.0, m.g), zero(SMatrix{3, 3, Float64})
+end
 
+@inline function sound_grad_hess(m::N2LinearSoundSpeed, x::SVector{3})
+    k   = m.g / m.c0^3
+    c   = 1 / sqrt(1 / m.c0^2 - 2 * k * x[3])
+    c2  = c * c
+    kc3 = k * c2 * c
+    dc  = SVector(0.0, 0.0, kc3)
+    Hc  = SMatrix{3, 3, Float64}(
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 3.0 * k * kc3 * c2,
+    )
+    return c, dc, Hc
+end
 @inline function ray_tube_area(u::SVector{21})
     p       = SVector(u[4],  u[5],  u[6])
     q_theta = SVector(u[7],  u[8],  u[9])
@@ -109,16 +133,19 @@ end
 @inline function ray_rhs_kinematic(u::SVector{6}, env, t)
     x = SVector(u[1], u[2], u[3])
     p = SVector(u[4], u[5], u[6])
-
     c  = sound_speed(env.ssp, x)
     dc = grad_c(env.ssp, x)
 
     dx = c^2 * p
-    dp = -dc * c * norm(p)^2
+    dp = -dc * c * dot(p,p)
 
     return vcat(dx, dp)
 end
 
+# OPT (State size): Packing `(phase, n_caustics, prev_sign)` into `u[19:21]` forces `Tsit5`
+# to integrate, error-estimate, and interpolate 3 zero-derivative components on every stage.
+# Storing them in a lightweight per-integrator aux struct shrinks `u` from SVector{21} to
+# SVector{18} (~14% less ODE arithmetic and smaller integrator cache).
 @inline function ray_rhs(u::SVector{21}, env, t)
     x       = SVector(u[1],  u[2],  u[3])
     p       = SVector(u[4],  u[5],  u[6])
@@ -127,42 +154,46 @@ end
     P_theta = SVector(u[13], u[14], u[15])
     P_phi   = SVector(u[16], u[17], u[18])
 
-    c  = sound_speed(env.ssp, x)
-    dc = grad_c(env.ssp, x)
-    Hc = hess_c(env.ssp, x)
+    c, dc, Hc = sound_grad_hess(env.ssp, x)
 
     dx = c^2 * p
-    dp = -dc * c * norm(p)^2
+    dp = -dc * c * dot(p,p)
 
-    dq_theta = 2 * c * dot(dc, q_theta) * p + c^2 * P_theta
-    dq_phi   = 2 * c * dot(dc, q_phi)   * p + c^2 * P_phi
-
-    dP_theta = -(Hc * q_theta) / c + (dot(dc, q_theta) / c^2) * dc
-    dP_phi   = -(Hc * q_phi)   / c + (dot(dc, q_phi)   / c^2) * dc
+    dot_dc_q_theta = dot(dc, q_theta)
+    dot_dc_q_phi = dot(dc, q_phi)
+    c2=c^2
+    dq_theta = 2 * c * dot_dc_q_theta * p + c2 * P_theta
+    dq_phi   = 2 * c * dot_dc_q_phi   * p + c2 * P_phi
+    c_inv= 1/c  
+    dP_theta = -(Hc * q_theta) *c_inv + (dot_dc_q_theta / c2) * dc
+    dP_phi   = -(Hc * q_phi)   *c_inv + (dot_dc_q_phi  / c2) * dc
 
     return vcat(dx, dp, dq_theta, dq_phi, dP_theta, dP_phi, SVector(0.0, 0.0, 0.0))
 end
 
 @inline function launch_kinematic(env, x0, theta, phi)
     c_src = sound_speed(env.ssp, x0)
-    t_hat = SVector(cos(theta) * cos(phi), cos(theta) * sin(phi), sin(theta))
+    st, ct = sincos(theta)
+    sp, cp = sincos(phi)
+    t_hat = SVector(ct * cp, ct * sp, st)
     p0    = t_hat / c_src
 
     return vcat(x0, p0)
 end
 
-function launch(env, x0, theta, phi)
+@inline function launch(env, x0, theta, phi)
     c_src = sound_speed(env.ssp, x0)
-
-    t_hat    = SVector(cos(theta) * cos(phi), cos(theta) * sin(phi), sin(theta))
-    dt_theta = SVector(-sin(theta) * cos(phi), -sin(theta) * sin(phi), cos(theta))
-    dt_phi   = SVector(-cos(theta) * sin(phi),  cos(theta) * cos(phi), 0.0)
-
-    p0       = t_hat / c_src
+    st, ct =sincos(theta) 
+    sp, cp = sincos(phi)
+    t_hat    = SVector(ct * cp, ct * sp, st)
+    dt_theta = SVector(-st * cp, -st * sp, ct)
+    dt_phi   = SVector(-ct * sp,  ct * cp, 0.0)
+    c_inv = 1/ c_src
+    p0       = t_hat * c_inv
     q_theta0 = SVector(0.0, 0.0, 0.0)
     q_phi0   = SVector(0.0, 0.0, 0.0)
-    P_theta0 = dt_theta / c_src
-    P_phi0   = dt_phi / c_src
+    P_theta0 = dt_theta * c_inv
+    P_phi0   = dt_phi  * c_inv
 
     # u[19] = boundary phase (rad), u[20] = n_caustics, u[21] = prev_sign (0.0 at point source)
     return vcat(x0, p0, q_theta0, q_phi0, P_theta0, P_phi0, SVector(0.0, 0.0, 0.0))
@@ -194,6 +225,7 @@ end
     dt_dalpha = -dot(n, q) / dot(n, x_dot)
     return reflect_vec(P, n) + (2.0 * (dot(n, dc) / c) * dt_dalpha) * n
 end
+
 
 function kinematic_reflection_callback(; save_positions = (false, false))
     @inline condition(u, t, integrator) = domain_g(integrator.p.topo, SVector(u[1], u[2], u[3]))
@@ -259,19 +291,25 @@ function flat_reflection_callback(; save_positions = (false, false))
     return ContinuousCallback(condition, nothing, affect!; save_positions = save_positions)
 end
 
+
 function caustic_callback()
     @inline condition(u, t, integrator) = true
 
     @inline function affect!(integrator)
+        u_modified!(integrator, false)
+
         u = integrator.u
         s = sign(ray_tube_area(u))
         if s != 0.0
             prev_s = u[21]
-            n_c = (prev_s != 0.0 && s != prev_s) ? u[20] + 1.0 : u[20]
-            u = Base.setindex(u, n_c, 20)
-            integrator.u = Base.setindex(u, s, 21)
+
+            if s != prev_s
+                n_c = (prev_s != 0.0) ? u[20] + 1.0 : u[20]
+                u = Base.setindex(u, n_c, 20)
+                integrator.u = Base.setindex(u, s, 21)
+            end
         end
-    end
+end
 
     return DiscreteCallback(condition, affect!; save_positions = (false, false))
 end
@@ -279,7 +317,7 @@ end
 @inline ray_phase(u::SVector{21}) = u[19] - round(Int, u[20]) * (π / 2)
 
 function kinematic_range_stop_callback(x0::SVector{3}, r1::Float64)
-    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
+    @inline condition(u, t, integrator) = (u[1]-x0[1])^2 + (u[2]-x0[2])^2 - r1^2 # Skip square root to optimize
     @inline affect!(integrator) = terminate!(integrator)
 
     return ContinuousCallback(
@@ -290,7 +328,7 @@ function kinematic_range_stop_callback(x0::SVector{3}, r1::Float64)
 end
 
 function range_stop_callback(x0::SVector{3}, r1::Float64)
-    @inline condition(u, t, integrator) = hypot(u[1] - x0[1], u[2] - x0[2]) - r1
+    @inline condition(u, t, integrator) = (u[1]-x0[1])^2 + (u[2]-x0[2])^2 - r1^2
 
     @inline function affect!(integrator)
         # Catch any caustic that happened on the final truncated step
@@ -312,6 +350,7 @@ function range_stop_callback(x0::SVector{3}, r1::Float64)
     )
 end
 
+
 function trace_fan_kinematic(
     prob_kin,
     x0::SVector{3},
@@ -327,6 +366,7 @@ function trace_fan_kinematic(
     integ = init(
         prob_kin, Tsit5();
         callback = cb_kin,
+        save_on = false,
         save_everystep = false,
         save_start = false,
         reltol = reltol,
@@ -345,7 +385,8 @@ function trace_fan_kinematic(
     return out, integ
 end
 
-function find_eigenrays_kinematic(
+function find_eigenrays_kinematic!(
+    eigenrays::Vector{Tuple{Float64, Float64, U}},
     z_cached::Vector{Tuple{Float64, Float64}},
     thetas::AbstractVector{<:Real},
     z1::Float64,
@@ -358,11 +399,10 @@ function find_eigenrays_kinematic(
     z_tol::Float64 = 1e-4,
     theta_tol::Float64 = 1e-10,
     max_iter::Int = 100
-)
+) where {U}
     @assert length(z_cached) == length(thetas) "z_cached and thetas must have the same length"
 
-    U = typeof(integ_dyn.u)
-    eigenrays = Vector{Tuple{Float64, Float64, U}}()
+    empty!(eigenrays)
     isempty(thetas) && return eigenrays
 
     env = integ_kin.p
@@ -409,6 +449,7 @@ function find_eigenrays_kinematic(
             theta_left  = Float64(thetas[i])
             theta_right = Float64(thetas[i + 1])
 
+
             solving_func = let theta_left = theta_left, theta_right = theta_right,
                                diff_left_z1 = diff_left_z1, diff_right_z1 = diff_right_z1,
                                z1 = z1
@@ -434,6 +475,28 @@ function find_eigenrays_kinematic(
     end
 
     return eigenrays
+end
+
+function find_eigenrays_kinematic(
+    z_cached::Vector{Tuple{Float64, Float64}},
+    thetas::AbstractVector{<:Real},
+    z1::Float64,
+    r1::Float64,
+    x0::SVector{3},
+    phi::Float64,
+    integ_kin,
+    integ_dyn;
+    r_tol::Float64 = 1e-3,
+    z_tol::Float64 = 1e-4,
+    theta_tol::Float64 = 1e-10,
+    max_iter::Int = 100
+)
+    U = typeof(integ_dyn.u)
+    eigenrays = Vector{Tuple{Float64, Float64, U}}()
+    return find_eigenrays_kinematic!(
+        eigenrays, z_cached, thetas, z1, r1, x0, phi, integ_kin, integ_dyn;
+        r_tol = r_tol, z_tol = z_tol, theta_tol = theta_tol, max_iter = max_iter
+    )
 end
 
 function make_callbacks(;
@@ -607,6 +670,37 @@ function trace_fan_ensemble(
         return out
     end
 
+    if ensemble_alg isa EnsembleThreads
+        U   = typeof(prob_base.u0)
+        n   = length(thetas)
+        out = Vector{Tuple{Float64, Float64, U}}(undef, n)
+        n == 0 && return out
+
+        t0 = prob_base.tspan[1]
+        nt = min(Threads.nthreads(), n)
+
+        @sync for tid in 1:nt
+            Threads.@spawn begin
+                integ = init(
+                    prob_base, Tsit5();
+                    callback = cb,
+                    save_everystep = false,
+                    save_start = false,
+                    reltol = reltol,
+                    abstol = abstol
+                )
+                for i in tid:nt:n
+                    reinit!(integ, launch(prob_base.p, x0, Float64(thetas[i]), phi); t0 = t0, erase_sol = true)
+                    solve!(integ)
+                    u_end = integ.u
+                    r_end = hypot(u_end[1] - x0[1], u_end[2] - x0[2])
+                    out[i] = abs(r_end - r1) > r_tol ? (NaN, NaN, u_end) : (u_end[3], integ.t, u_end)
+                end
+            end
+        end
+        return out
+    end
+
     pf = let x0 = x0, thetas = thetas, phi = phi
         (prob, ctx) -> remake(prob; u0 = launch(prob.p, x0, Float64(thetas[ctx.sim_id]), phi))
     end
@@ -654,6 +748,8 @@ function coherent_pressure(
 )
     omega = 2.0 * Float64(pi) * freq
     P = 0.0 + 0.0im
+    # OPT (Loop-invariant): `ray_amplitude` re-evaluates `sound_speed(env.ssp, x0)` on every
+    # eigenray even though `x0` is constant; hoist `c0 = sound_speed(env.ssp, x0)` above the loop.
     for (theta0, t, u_end) in eigenrays
         A = ray_amplitude(env, x0, theta0, u_end; S0 = S0)
         phase = omega * t + ray_phase(u_end)

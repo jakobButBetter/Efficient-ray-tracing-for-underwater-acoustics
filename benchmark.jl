@@ -76,10 +76,13 @@ function waveguide_eigenray_only(
             abstol = abstol,
         )
 
+        U = typeof(integ_dyn.u)
+        eigs = sizehint!(Vector{Tuple{Float64, Float64, U}}(), 64)
+
         for j in 1:nz
             z1 = Float64(z[j])
-            eigs = find_eigenrays_kinematic(
-                z_cached, thetas, z1, r1, x0, phi, integ_kin, integ_dyn;
+            find_eigenrays_kinematic!(
+                eigs, z_cached, thetas, z1, r1, x0, phi, integ_kin, integ_dyn;
                 r_tol = r_tol,
                 z_tol = z_tol,
                 theta_tol = theta_tol,
@@ -932,6 +935,146 @@ function _gpu_hw_specs()
     return (; dev_name, nsm, clock_ghz, peak_bw_gbs, peak_fp32_gflops, peak_fp64_gflops, max_threads_sm, max_regs_sm, cc = "$(cc.major).$(cc.minor)")
 end
 
+const _NCU_ROOFLINE_METRICS = join((
+    "dram__bytes.sum",
+    "gpu__time_duration.sum",
+    "smsp__sass_thread_inst_executed_op_dadd_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_dmul_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_dfma_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_fadd_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_fmul_pred_on.sum",
+    "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum",
+), ",")
+
+function _split_csv_line(line::AbstractString)
+    fields, buf, in_q = String[], IOBuffer(), false
+    for c in line
+        if c == '"'
+            in_q = !in_q
+        elseif c == ',' && !in_q
+            push!(fields, String(take!(buf)))
+        else
+            write(buf, c)
+        end
+    end
+    push!(fields, String(take!(buf)))
+    return fields
+end
+
+function _ncu_stage_name(nm::AbstractString)
+    for k in ("fan_kernel", "bracket_kernel", "brent_kernel", "eigenray_pressure_kernel")
+        occursin(k, nm) && return k * "!"
+    end
+    return nothing
+end
+
+function _parse_ncu_csv(csv_text::AbstractString)
+    totals = Dict{Tuple{String, String}, Float64}()
+    ik = im = iv = 0
+    for raw in eachline(IOBuffer(csv_text))
+        line = strip(raw)
+        (isempty(line) || startswith(line, "==")) && continue
+        cols = strip.(_split_csv_line(line))
+        if ik == 0
+            if "Kernel Name" in cols && "Metric Name" in cols && "Metric Value" in cols
+                ik = findfirst(==("Kernel Name"), cols)
+                im = findfirst(==("Metric Name"), cols)
+                iv = findfirst(==("Metric Value"), cols)
+            end
+            continue
+        end
+        length(cols) < max(ik, im, iv) && continue
+        st = _ncu_stage_name(cols[ik])
+        isnothing(st) && continue
+        val = tryparse(Float64, replace(cols[iv], ',' => ""))
+        isnothing(val) && continue
+        key = (st, cols[im])
+        totals[key] = get(totals, key, 0.0) + val
+    end
+    return totals
+end
+
+function _collect_ncu_roofline(
+    nr::Int, nz::Int;
+    problem::String,
+    T::Type{<:AbstractFloat},
+    theta_max::Float64,
+    n_theta::Int,
+    omega::Float64,
+)
+    ncu = Sys.which("ncu")
+    isnothing(ncu) && error("`ncu` (NVIDIA Nsight Compute) not found on PATH.")
+
+    gpu_file = abspath(joinpath(@__DIR__, "ray_tracing_gpu.jl"))
+    is_free  = problem == "free"
+    max_eigs = is_free ? 4 : 30
+    T_name   = string(T)
+
+    return mktempdir() do tmpdir
+        worker_path = joinpath(tmpdir, "ncu_worker.jl")
+        csv_path    = joinpath(tmpdir, "ncu_metrics.csv")
+
+        write(worker_path, """
+        using CUDA
+        include($(repr(gpu_file)))
+        using .RayTracingGPU
+
+        const T = $T_name
+        ssp = RayTracingGPU.LinearSoundSpeed(T(1500.0), zero(T))
+        env = $(is_free) ?
+            RayTracingGPU.Environment(ssp, RayTracingGPU.FreeSpace()) :
+            RayTracingGPU.Environment(ssp, RayTracingGPU.FlatWaveguide(100.0, RayTracingGPU.PRESSURE_RELEASE, RayTracingGPU.RIGID; T = T))
+        kw = T === Float64 ?
+            (; theta_max = $(theta_max), r_tol = 1e-3, z_tol = 1e-4, theta_tol = 1e-10,
+               reltol_kin = 1e-8, abstol_kin = 1e-10, reltol_dyn = 1e-10, abstol_dyn = 1e-12,
+               max_eigs_per_pt = $(max_eigs)) :
+            (; theta_max = $(theta_max), r_tol = 1e-3, z_tol = 1e-4, max_eigs_per_pt = $(max_eigs))
+
+        CUDA.@sync RayTracingGPU.eigenray_tl_gpu(range(500.0, 2000.0; length = 4), range(20.0, 80.0; length = 4), 50.0, $(omega), env; T = T, n_theta = 51, kw...)
+
+        r = range(2000.0 / $(nr), 2000.0; length = $(nr))
+        z = range(100.0 / ($(nz) + 1), 100.0 - 100.0 / ($(nz) + 1); length = $(nz))
+        CUDA.reclaim()
+        CUDA.@profile external = true begin
+            CUDA.@sync RayTracingGPU.eigenray_tl_gpu(r, z, 50.0, $(omega), env; T = T, n_theta = $(n_theta), kw...)
+        end
+        """)
+
+        argv = String[
+            ncu, "--profile-from-start", "off", "--csv", "--print-units", "base",
+            "--clock-control", "none", "--metrics", _NCU_ROOFLINE_METRICS, "--log-file", csv_path,
+        ]
+        append!(argv, Base.julia_cmd().exec)
+        proj = Base.active_project()
+        !isnothing(proj) && push!(argv, "--project=$proj")
+        push!(argv, worker_path)
+
+        println("  [ncu] Collecting Roofline counters ($problem, $T_name)...")
+        proc     = run(ignorestatus(Cmd(argv)))
+        csv_text = isfile(csv_path) ? read(csv_path, String) : ""
+        !success(proc) && error("`ncu` failed (exit $(proc.exitcode)):\n$csv_text")
+
+        totals = _parse_ncu_csv(csv_text)
+        isempty(totals) && error("`ncu` produced no kernel metrics (check GPU counter permissions / ERR_NVGPUCTRPERM).")
+
+        knames = ("fan_kernel!", "bracket_kernel!", "brent_kernel!", "eigenray_pressure_kernel!")
+        g(k, m) = get(totals, (k, m), 0.0)
+        k_bytes  = [g(k, "dram__bytes.sum") for k in knames]
+        k_ncu_ms = [g(k, "gpu__time_duration.sum") * 1e-6 for k in knames]
+        k_flops  = if T === Float64
+            [g(k, "smsp__sass_thread_inst_executed_op_dadd_pred_on.sum") +
+             g(k, "smsp__sass_thread_inst_executed_op_dmul_pred_on.sum") +
+             2.0 * g(k, "smsp__sass_thread_inst_executed_op_dfma_pred_on.sum") for k in knames]
+        else
+            [g(k, "smsp__sass_thread_inst_executed_op_fadd_pred_on.sum") +
+             g(k, "smsp__sass_thread_inst_executed_op_fmul_pred_on.sum") +
+             2.0 * g(k, "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum") for k in knames]
+        end
+
+        return (; bytes = k_bytes, flops = k_flops, time_ms = k_ncu_ms)
+    end
+end
+
 function _profile_gpu_run(
     nr::Int, nz::Int;
     problem::String = "waveguide",
@@ -1029,33 +1172,22 @@ function _profile_gpu_run(
         end
     end
 
-    # First-order global-memory traffic & FLOP estimates for Roofline classification
-    szT = sizeof(T)
-    szB = sizeof(RayTracingGPU.Bracket{T})
-    n_brk = res.n_brackets
-    n_eig = sum(res.counts)
-
-    # Bytes transferred between global VRAM and SMs per kernel
-    bytes_fan     = Float64(n_theta * nr * szT)
-    # bracket_kernel! streams z_cached column per receiver (L2-cached across nz, minimum 1× read + output brackets;
-    # upper bound nz× reads; use effective L1/L2 traffic = nr * n_theta * szT + nr * nz * n_theta * szT / 8 + n_brk * szB)
-    bytes_bracket = Float64(nr * n_theta * szT + nr * nz * szT + n_brk * szB)
-    bytes_brent   = Float64(n_brk * (szB + 3 * szT))
-    bytes_dyn     = Float64(n_eig * (szB + 6 * szT + 4))
-
-    # Estimated FLOPs per kernel (DP5 6-state ≈ 260 FLOPs/step, 18-state ≈ 980 FLOPs/step;
-    # average waveguide ray to r_mid=1000m takes ~45 steps with reflections; Brent averages ~6 traces)
-    steps_avg  = is_free ? 10.0 : 45.0
-    flops_fan     = Float64(n_threads["fan_kernel!"]) * steps_avg * 260.0
-    flops_bracket = Float64(nr * nz * n_theta * 3.0)
-    flops_brent   = Float64(n_brk) * 6.0 * steps_avg * 260.0
-    flops_dyn     = Float64(n_eig) * steps_avg * 980.0
-
-    knames = stages[1:4]
-    k_bytes  = [bytes_fan, bytes_bracket, bytes_brent, bytes_dyn]
-    k_flops  = [flops_fan, flops_bracket, flops_brent, flops_dyn]
+    n_brk   = res.n_brackets
+    n_eig   = sum(res.counts)
+    knames  = stages[1:4]
+    ncu_res = _collect_ncu_roofline(
+        nr, nz;
+        problem = problem, T = T, theta_max = theta_max,
+        n_theta = n_theta, omega = omega,
+    )
+    k_bytes  = ncu_res.bytes
+    k_flops  = ncu_res.flops
     k_ai     = k_flops ./ max.(k_bytes, 1.0)
-    k_gflops = [times_ms[knames[i]] > 0 ? k_flops[i] / (times_ms[knames[i]] * 1e6) : 0.0 for i in 1:4]
+    k_gflops = [
+        let dt = ncu_res.time_ms[i] > 0.0 ? ncu_res.time_ms[i] : times_ms[knames[i]]
+            dt > 0.0 ? k_flops[i] / (dt * 1e6) : 0.0
+        end for i in 1:4
+    ]
 
     return (;
         problem,
@@ -1071,6 +1203,8 @@ function _profile_gpu_run(
         local_mem_bytes = [lmem_b[s] for s in knames],
         block_threads = [blk_th[s] for s in knames],
         occupancy_pct = [occ_pct[s] for s in knames],
+        flops = k_flops,
+        bytes = k_bytes,
         ai = k_ai,
         gflops = k_gflops,
     )
@@ -1093,6 +1227,13 @@ function compute_gpu_profile(; nr::Int = 100, nz::Int = 50, n_theta::Int = 801)
                 wg_f64.kernel_names[i], wg_f64.registers[i], wg_f64.local_mem_bytes[i],
                 wg_f64.block_threads[i], wg_f64.occupancy_pct[i],
                 wg_f64.times_ms[i] / max(wg_f32.times_ms[i], 1e-6))
+    end
+    println("  Waveguide Roofline metrics (Nsight Compute):")
+    for (lbl, run) in (("F64", wg_f64), ("F32", wg_f32))
+        for i in 1:4
+            @printf("    [%s] %-25s FLOP=%9.2e | DRAM=%9.2e B | AI=%8.2f F/B | %8.2f GFLOP/s\n",
+                    lbl, run.kernel_names[i], run.flops[i], run.bytes[i], run.ai[i], run.gflops[i])
+        end
     end
     return (; hw, wg_f64, wg_f32, free_f64)
 end
@@ -1288,7 +1429,8 @@ function parse_recompute_flags(args)
     recompute_free_strong = false
     recompute_weak        = false
     recompute_fan         = false
-    recompute_profile     = false
+    recompute_profile_cpu = false
+    recompute_profile_gpu = false
     recompute_diffeqgpu   = false
 
     i = 1
@@ -1307,11 +1449,16 @@ function parse_recompute_flags(args)
         elseif arg == "--recompute-fan" || arg == "--recompute=fan"
             recompute_fan = true
         elseif arg == "--recompute-profile" || arg == "--recompute=profile"
-            recompute_profile = true
+            recompute_profile_cpu = true
+            recompute_profile_gpu = true
+        elseif arg == "--recompute-profile-cpu" || arg == "--recompute=profile-cpu"
+            recompute_profile_cpu = true
+        elseif arg == "--recompute-profile-gpu" || arg == "--recompute=profile-gpu"
+            recompute_profile_gpu = true
         elseif arg == "--recompute-diffeqgpu" || arg == "--recompute=diffeqgpu"
             recompute_diffeqgpu = true
         elseif arg == "--recompute"
-            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "profile", "diffeqgpu", "all")
+            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "profile", "profile-cpu", "profile-gpu", "diffeqgpu", "all")
                 target = args[i + 1]
                 i += 1
                 if target == "lloyd"
@@ -1327,7 +1474,12 @@ function parse_recompute_flags(args)
                 elseif target == "fan"
                     recompute_fan = true
                 elseif target == "profile"
-                    recompute_profile = true
+                    recompute_profile_cpu = true
+                    recompute_profile_gpu = true
+                elseif target == "profile-cpu"
+                    recompute_profile_cpu = true
+                elseif target == "profile-gpu"
+                    recompute_profile_gpu = true
                 elseif target == "diffeqgpu"
                     recompute_diffeqgpu = true
                 else
@@ -1339,7 +1491,7 @@ function parse_recompute_flags(args)
         end
         i += 1
     end
-    return (; recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong, recompute_weak, recompute_fan, recompute_profile, recompute_diffeqgpu)
+    return (; recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong, recompute_weak, recompute_fan, recompute_profile_cpu, recompute_profile_gpu, recompute_diffeqgpu)
 end
 
 function load_or_compute(;
@@ -1352,18 +1504,23 @@ function load_or_compute(;
     recompute_weak::Bool = false,
     recompute_fan::Bool = false,
     recompute_profile::Bool = false,
+    recompute_profile_cpu::Bool = false,
+    recompute_profile_gpu::Bool = false,
     recompute_diffeqgpu::Bool = false,
 )
+    recompute_profile_cpu |= recompute_profile
+    recompute_profile_gpu |= recompute_profile
+
     has_cache = isfile(cache_file)
     cached    = has_cache ? deserialize(cache_file) : (;)
     get_c(k)  = haskey(cached, k) ? getfield(cached, k) : nothing
 
-    if !recompute && !recompute_gpu && !recompute_lloyd && !recompute_free && !recompute_free_strong && !recompute_weak && !recompute_fan && !recompute_profile && !recompute_diffeqgpu && has_cache
+    if !recompute && !recompute_gpu && !recompute_lloyd && !recompute_free && !recompute_free_strong && !recompute_weak && !recompute_fan && !recompute_profile_cpu && !recompute_profile_gpu && !recompute_diffeqgpu && has_cache
         println("Loading cached results from $cache_file")
         return cached
     end
 
-    if !recompute && (recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong || recompute_weak || recompute_fan || recompute_profile || recompute_diffeqgpu)
+    if !recompute && (recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong || recompute_weak || recompute_fan || recompute_profile_cpu || recompute_profile_gpu || recompute_diffeqgpu)
         strong            = get_c(:strong)
         scaling           = get_c(:scaling)
         gpu_f64           = get_c(:gpu_f64)
@@ -1416,9 +1573,12 @@ function load_or_compute(;
             fan_strong = compute_fan_strong_scaling()
             fan_weak   = compute_fan_weak_scaling()
         end
-        if recompute_profile
-            println("Keeping existing cache; recomputing CPU & GPU profiling data...")
+        if recompute_profile_cpu
+            println("Keeping existing cache; recomputing CPU profiling data...")
             cpu_profile = compute_cpu_profile()
+        end
+        if recompute_profile_gpu
+            println("Keeping existing cache; recomputing GPU profiling data...")
             gpu_profile = CUDA.functional() ? compute_gpu_profile() : nothing
         end
         if recompute_diffeqgpu
@@ -1771,7 +1931,7 @@ function plot_gpu_profile(gp; prefix::String = "gpu_profile", title_tag::String 
         ylabel = "Performance [GFLOP/s]",
         xlims = (1e-2, 1e4),
         ylims = (1e-1, hw.peak_fp32_gflops * 4.0),
-        title = "$(title_tag) Roofline: F64 (filled) vs. F32 (open)\n(BW = $(round(Int, hw.peak_bw_gbs)) GB/s)",
+        title = "$(title_tag) Roofline: F64 (filled) vs. F32 (open)\n(Nsight Compute, BW = $(round(Int, hw.peak_bw_gbs)) GB/s)",
         legend = :topleft,
         size = A4_WIDE_SIZE, A4_STYLE...,
         legendfontsize = 7, top_margin = 5Plots.mm,
@@ -1908,7 +2068,8 @@ if abspath(PROGRAM_FILE) == @__FILE__()
         recompute_free_strong = flags.recompute_free_strong,
         recompute_weak        = flags.recompute_weak,
         recompute_fan         = flags.recompute_fan,
-        recompute_profile     = flags.recompute_profile,
+        recompute_profile_cpu = flags.recompute_profile_cpu,
+        recompute_profile_gpu = flags.recompute_profile_gpu,
         recompute_diffeqgpu   = flags.recompute_diffeqgpu,
     )
 
@@ -1930,7 +2091,7 @@ if abspath(PROGRAM_FILE) == @__FILE__()
     gpu_profile       = haskey(results, :gpu_profile)       ? results.gpu_profile       : nothing
     diffeqgpu_scaling = haskey(results, :diffeqgpu_scaling) ? results.diffeqgpu_scaling : nothing
 
-    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong || flags.recompute_weak || flags.recompute_fan || flags.recompute_profile || flags.recompute_diffeqgpu
+    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong || flags.recompute_weak || flags.recompute_fan || flags.recompute_profile_cpu || flags.recompute_profile_gpu || flags.recompute_diffeqgpu
     show_all   = !any_subset || flags.recompute || flags.recompute_gpu
 
     if show_all && !isnothing(strong)
@@ -1995,12 +2156,12 @@ if abspath(PROGRAM_FILE) == @__FILE__()
             display(p)
         end
     end
-    if (show_all || flags.recompute_profile) && !isnothing(cpu_profile)
+    if (show_all || flags.recompute_profile_cpu) && !isnothing(cpu_profile)
         for p in plot_cpu_profile(cpu_profile; prefix = "cpu_profile")
             display(p)
         end
     end
-    if (show_all || flags.recompute_profile) && !isnothing(gpu_profile)
+    if (show_all || flags.recompute_profile_gpu) && !isnothing(gpu_profile)
         for p in plot_gpu_profile(gpu_profile; prefix = "gpu_profile")
             display(p)
         end
