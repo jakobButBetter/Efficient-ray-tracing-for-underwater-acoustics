@@ -968,6 +968,27 @@ function _ncu_stage_name(nm::AbstractString)
     return nothing
 end
 
+function _parse_ncu_number(s::AbstractString)
+    # Strip whitespace and non-ASCII bytes (e.g. Windows CP1252 0xA0 NBSP thousands separator)
+    raw = strip(s)
+    had_sep = any(b -> b == 0x20 || b >= 0x80, codeunits(raw))
+    t = String(filter(b -> b < 0x80 && !isspace(Char(b)), collect(codeunits(raw))))
+    if occursin(',', t) && occursin('.', t)
+        t = findlast(',', t) > findlast('.', t) ?
+            replace(replace(t, '.' => ""), ',' => '.') :
+            replace(t, ',' => "")
+    elseif occursin(',', t)
+        if had_sep || (count(==(','), t) == 1 && length(t) - findfirst(',', t) != 3)
+            t = replace(t, ',' => '.')
+        else
+            t = replace(t, ',' => "")
+        end
+    elseif count(==('.'), t) > 1
+        t = replace(t, '.' => "")
+    end
+    return tryparse(Float64, t)
+end
+
 function _parse_ncu_csv(csv_text::AbstractString)
     totals = Dict{Tuple{String, String}, Float64}()
     ik = im = iv = 0
@@ -986,7 +1007,7 @@ function _parse_ncu_csv(csv_text::AbstractString)
         length(cols) < max(ik, im, iv) && continue
         st = _ncu_stage_name(cols[ik])
         isnothing(st) && continue
-        val = tryparse(Float64, replace(cols[iv], ',' => ""))
+        val = _parse_ncu_number(cols[iv])
         isnothing(val) && continue
         key = (st, cols[im])
         totals[key] = get(totals, key, 0.0) + val
@@ -1044,6 +1065,9 @@ function _collect_ncu_roofline(
             ncu, "--profile-from-start", "off", "--csv", "--print-units", "base",
             "--clock-control", "none", "--metrics", _NCU_ROOFLINE_METRICS, "--log-file", csv_path,
         ]
+        if !endswith(lowercase(ncu), ".bat")
+            append!(argv, ("-k", "regex:fan_kernel|bracket_kernel|brent_kernel|eigenray_pressure_kernel"))
+        end
         append!(argv, Base.julia_cmd().exec)
         proj = Base.active_project()
         !isnothing(proj) && push!(argv, "--project=$proj")
@@ -1069,6 +1093,11 @@ function _collect_ncu_roofline(
             [g(k, "smsp__sass_thread_inst_executed_op_fadd_pred_on.sum") +
              g(k, "smsp__sass_thread_inst_executed_op_fmul_pred_on.sum") +
              2.0 * g(k, "smsp__sass_thread_inst_executed_op_ffma_pred_on.sum") for k in knames]
+        end
+
+        if all(==(0.0), k_flops) || all(==(0.0), k_bytes)
+            preview = join(first(collect(eachline(IOBuffer(csv_text))), 25), "\n")
+            @warn "ncu parsed zero FLOPs or DRAM bytes; first CSV lines:\n$preview"
         end
 
         return (; bytes = k_bytes, flops = k_flops, time_ms = k_ncu_ms)
