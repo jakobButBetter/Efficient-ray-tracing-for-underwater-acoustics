@@ -303,6 +303,32 @@ function plot_err_vs_time(prob; reltol = 1e-10, abstol = 1e-12,
     return p
 end
 
+function plot_err_vs_range(prob; reltol = 1e-10, abstol = 1e-12,
+                           logscale = true, savepath = nothing)
+
+    s = solve(prob, Tsit5(); reltol = reltol, abstol = abstol)
+
+    model = prob.p.ssp
+    x0    = SVector(prob.u0[1], prob.u0[2], prob.u0[3])
+    theta, phi = launch_angles(prob.u0, sound_speed(model, x0))
+
+    ks  = 2:length(s.t)
+    rs  = [hypot(s.u[k][1] - x0[1], s.u[k][2] - x0[2]) for k in ks]
+    err = [norm(SVector(s.u[k][1], s.u[k][2], s.u[k][3]) -
+                analytic_position(model, x0, theta, phi, s.t[k]))
+           for k in ks]
+
+    p = plot(rs, max.(err, eps());
+             marker = :circle, ms = 2.8, lw = 1.6, color = PAL_BLUE,
+             xlabel = raw"range x (m)", ylabel = "position error (m)",
+             yscale = logscale ? :log10 : :identity, legend = false,
+             title = "Position Error vs. Range\n($(nameof(typeof(model))), reltol = $reltol)",
+             size = A4_FIG_SIZE, A4_STYLE..., top_margin = 5Plots.mm)
+
+    isnothing(savepath) || savefig(p, savepath)
+    return p
+end
+
 
 function plot_eigenrays(
     env::Environment,
@@ -591,6 +617,9 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
     prob_err = build_ray_problem(env_A, x0, theta, phi, tspan; reflections = false)
     p5 = plot_err_vs_time(prob_err; savepath = "err_vs_time.pdf")
     display(p5)
+
+    p5b = plot_err_vs_range(prob_err; savepath = "err_vs_range.pdf")
+    display(p5b)
 
     p6, eigs = plot_eigenrays(env_A, 150.0, 1500.0, 50.0;
                           z_top = 0.0, z_bot = H,
