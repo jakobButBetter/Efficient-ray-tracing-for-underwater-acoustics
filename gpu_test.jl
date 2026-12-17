@@ -64,7 +64,9 @@ function _sub_heatmap(
     show_xlabel::Bool = true,
     show_ylabel::Bool = true,
     show_surface::Bool = false,
+    z_bottom::Union{Nothing, Real} = nothing,
 )
+    y_hi = isnothing(z_bottom) ? maximum(z) : Float64(z_bottom)
     p = heatmap(
         r, z, Z;
         yflip = true,
@@ -78,13 +80,16 @@ function _sub_heatmap(
         colorbar_tickfontsize = 8,
         title = title,
         xlims = (first(r), last(r)),
-        ylims = (0.0, maximum(z)),
+        ylims = (0.0, y_hi),
         size = A4_HEATMAP_SIZE,
         A4_STYLE...,
         right_margin = 12Plots.mm,
     )
     if show_surface
         hline!(p, [0.0]; color = :dodgerblue, lw = 1.5, ls = :dash, label = false)
+    end
+    if !isnothing(z_bottom)
+        hline!(p, [Float64(z_bottom)]; color = :black, lw = 1.8, label = false)
     end
     scatter!(
         p, [first(r)], [z_s];
@@ -240,6 +245,44 @@ function plot_tl_diff_slices(
     return (p1, p2, p3, p4)
 end
 
+"""
+Standalone A4 Waveguide Transmission Loss figures computed with `RayTracingGPU`:
+  1. `<prefix>.pdf`            — Coherent TL [dB]
+  2. `<prefix>_incoherent.pdf` — Incoherent TL [dB]
+"""
+function plot_waveguide_tl_gpu(
+    r, z, res_wg;
+    z_s::Real,
+    H::Real = 100.0,
+    clims_tl::Tuple{Real, Real} = (30, 90),
+    prefix::Union{Nothing, AbstractString} = "tl_waveguide_gpu",
+)
+    tl_cmap = cgrad(:viridis, rev = true)
+
+    p_coh = _sub_heatmap(
+        r, z, Float64.(res_wg.TL_coh);
+        z_s = z_s, clims = clims_tl, cmap = tl_cmap,
+        colorbar_title = "TL [dB]",
+        show_surface = true,
+        z_bottom = H,
+        title = "Waveguide (\$H = $(round(Int, H))\$ m) — GPU Coherent TL",
+    )
+    p_inc = _sub_heatmap(
+        r, z, Float64.(res_wg.TL_inc);
+        z_s = z_s, clims = clims_tl, cmap = tl_cmap,
+        colorbar_title = "TL [dB]",
+        show_surface = true,
+        z_bottom = H,
+        title = "Waveguide (\$H = $(round(Int, H))\$ m) — GPU Incoherent TL",
+    )
+
+    if !isnothing(prefix)
+        savefig(p_coh, "$(prefix).pdf")
+        savefig(p_inc, "$(prefix)_incoherent.pdf")
+    end
+    return (p_coh, p_inc)
+end
+
 # -------------------------------------------------------------------------
 # Run Comparison
 # -------------------------------------------------------------------------
@@ -303,7 +346,29 @@ function main()
         z_slice = 30.0, r_slice = 1000.0, prefix = "tl_diff_slices",
     )
 
-    for p in (ps_free..., ps_semi..., ps_slices...)
+    # Waveguide TL (flat waveguide: pressure-release surface at z = 0, rigid seabed at z = H)
+    H_wg      = 100.0
+    z_wg      = range(2.0, H_wg - 2.0; length = 200)
+    env_wg    = RTG.Environment(ssp, RTG.FlatWaveguide(H_wg, RTG.PRESSURE_RELEASE, RTG.RIGID; T = Float64))
+    theta_wg  = deg2rad(60.0)
+    n_th_wg   = 1501
+    CUDA.@sync RTG.eigenray_tl_gpu(r_w, z_w, z_s, omega, env_wg; theta_max = theta_wg, n_theta = 51, max_eigs_per_pt = 30)
+
+    t0 = time_ns()
+    res_wg = CUDA.@sync RTG.eigenray_tl_gpu(
+        r, z_wg, z_s, omega, env_wg;
+        theta_max = theta_wg, n_theta = n_th_wg, max_eigs_per_pt = 30,
+    )
+    t_wg = (time_ns() - t0) * 1e-9
+    @printf("Waveguide     | %.3fs | eigs/pt min=%d med=%.0f max=%d | total=%d\n\n",
+        t_wg, minimum(res_wg.counts), median(res_wg.counts), maximum(res_wg.counts), sum(res_wg.counts))
+
+    ps_wg = plot_waveguide_tl_gpu(
+        r, z_wg, res_wg;
+        z_s = z_s, H = H_wg, clims_tl = (30, 90), prefix = "tl_waveguide_gpu",
+    )
+
+    for p in (ps_free..., ps_semi..., ps_slices..., ps_wg...)
         display(p)
     end
 end

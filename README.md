@@ -333,11 +333,14 @@ julia -t 16 benchmark.jl --recompute-free         # Free-Space CPU strong + CPU/
 julia -t 16 benchmark.jl --recompute-free-strong  # Free-Space CPU strong scaling only
 julia -t 16 benchmark.jl --recompute-weak         # CPU weak scaling (Waveguide, Lloyd, Free Space)
 julia -t 16 benchmark.jl --recompute-fan          # Single-source massive ray-fan strong & weak scaling
-julia -t 16 benchmark.jl --recompute-profile      # CPU & GPU profiling graphs (cpu_profile_*.pdf, gpu_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-profile-cpu  # CPU profiling graphs only (cpu_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-profile-gpu  # GPU profiling graphs only (gpu_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-diffeqgpu # Free-space ray-fan scaling: CPU vs. Custom GPU vs. DiffEqGPU (free_space_ray_fan_scaling.pdf)
-julia -t 16 benchmark.jl --recompute              # Recompute everything from scratch
+julia -t 16 benchmark.jl --recompute-profile             # CPU, GPU & DiffEqGPU profiling graphs
+julia -t 16 benchmark.jl --recompute-profile-cpu         # CPU profiling graphs only (cpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute-profile-gpu         # GPU eigenray profiling graphs only (gpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute-profile-diffeqgpu   # DiffEqGPU free-space ray-fan profiling: F64 & F32 (diffeqgpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute-profile-custom-fan  # Custom CUDA ray-fan profiling: Free-Space & Waveguide, F64 & F32 (custom_fan_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute-diffeqgpu           # Free-space ray-fan scaling: CPU vs. Custom GPU vs. DiffEqGPU (free_space_ray_fan_*.pdf)
+julia -t 16 benchmark.jl --recompute-waveguide-fan       # Waveguide ray-fan scaling: CPU vs. Custom GPU (waveguide_ray_fan_*.pdf)
+julia -t 16 benchmark.jl --recompute                     # Recompute everything from scratch
 ```
 
 > **GPU Profiling Note (`--recompute-profile`):** GPU Roofline metrics (FLOPs, DRAM bytes, arithmetic intensity, and GFLOP/s) are measured using **NVIDIA Nsight Compute (`ncu`)**. Make sure `ncu` is installed.
