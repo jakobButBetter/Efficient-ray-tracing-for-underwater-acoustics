@@ -323,23 +323,25 @@ julia gpu_test.jl
 [`benchmark.jl`](benchmark.jl) caches results in `waveguide_bench_cache.jls` and generates PDF plots. You can run all benchmarks or selectively recompute individual suites:
 
 ```powershell
-# Load from cache and regenerate plots (or run everything if no cache exists)
+# Load from cache and regenerate all plots (or run everything if no cache exists)
 julia -t 16 benchmark.jl
+julia benchmark.jl --help
 
-# Recompute specific benchmark suites (preserves other cached results):
-julia -t 16 benchmark.jl --recompute-gpu          # GPU grid scaling (Waveguide & Free Space)
-julia -t 16 benchmark.jl --recompute-lloyd        # Lloyd's Mirror CPU strong scaling
-julia -t 16 benchmark.jl --recompute-free         # Free-Space CPU strong + CPU/GPU grid scaling
-julia -t 16 benchmark.jl --recompute-free-strong  # Free-Space CPU strong scaling only
-julia -t 16 benchmark.jl --recompute-weak         # CPU weak scaling (Waveguide, Lloyd, Free Space)
-julia -t 16 benchmark.jl --recompute-fan          # Single-source massive ray-fan strong & weak scaling
-julia -t 16 benchmark.jl --recompute-profile             # CPU, GPU & DiffEqGPU profiling graphs
-julia -t 16 benchmark.jl --recompute-profile-cpu         # CPU profiling graphs only (cpu_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-profile-gpu         # GPU eigenray profiling graphs only (gpu_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-profile-diffeqgpu   # DiffEqGPU free-space ray-fan profiling: F64 & F32 (diffeqgpu_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-profile-custom-fan  # Custom CUDA ray-fan profiling: Free-Space & Waveguide, F64 & F32 (custom_fan_profile_*.pdf)
-julia -t 16 benchmark.jl --recompute-diffeqgpu           # Free-space ray-fan scaling: CPU vs. Custom GPU vs. DiffEqGPU (free_space_ray_fan_*.pdf)
-julia -t 16 benchmark.jl --recompute-waveguide-fan       # Waveguide ray-fan scaling: CPU vs. Custom GPU (waveguide_ray_fan_*.pdf)
+# Recompute specific suites (preserves other cached results; flags are combinable):
+#   Forms supported: --recompute=<target>, --recompute-<target>, or --recompute <target>
+julia -t 16 benchmark.jl --recompute=strong              # Eigenray CPU strong scaling (Waveguide, Lloyd, Free Space)
+julia -t 16 benchmark.jl --recompute=weak                # Eigenray CPU weak scaling (Waveguide, Lloyd, Free Space)
+julia -t 16 benchmark.jl --recompute=grid                # Eigenray grid scaling: CPU + GPU (Waveguide & Free Space)
+julia -t 16 benchmark.jl --recompute=grid-gpu            # Eigenray GPU grid scaling only (F64 & F32)
+julia -t 16 benchmark.jl --recompute=fan                 # All 3D dynamic ray-fan scaling suites (fan-cpu, fan-free, fan-waveguide)
+julia -t 16 benchmark.jl --recompute=fan-cpu             # CPU massive 3D ray-fan strong & weak scaling
+julia -t 16 benchmark.jl --recompute=fan-free            # Free-Space 3D ray-fan scaling: CPU vs. Custom GPU vs. DiffEqGPU
+julia -t 16 benchmark.jl --recompute=fan-waveguide       # Waveguide 3D ray-fan scaling: CPU vs. Custom GPU
+julia -t 16 benchmark.jl --recompute=profile             # All profiling suites (CPU, GPU eigenray, DiffEqGPU, Custom CUDA ray-fan)
+julia -t 16 benchmark.jl --recompute=profile-cpu         # CPU profiling graphs only (cpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute=profile-gpu         # Custom GPU eigenray profiling graphs only (gpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute=profile-diffeqgpu   # DiffEqGPU free-space 3D ray-fan profiling (diffeqgpu_profile_*.pdf)
+julia -t 16 benchmark.jl --recompute=profile-custom-fan  # Custom CUDA 3D ray-fan profiling: Free & WG (custom_fan_profile_*.pdf)
 julia -t 16 benchmark.jl --recompute                     # Recompute everything from scratch
 ```
 
