@@ -306,6 +306,68 @@ if "--worker" in ARGS
     exit(0)
 end
 
+const RECOMPUTE_ATOMIC = (
+    :strong,
+    :weak,
+    :grid_cpu,
+    :grid_gpu,
+    :fan_cpu,
+    :fan_free,
+    :fan_waveguide,
+    :profile_cpu,
+    :profile_gpu,
+    :profile_diffeqgpu,
+    :profile_custom_fan,
+)
+
+const RECOMPUTE_TARGET_MAP = Dict{String, Vector{Symbol}}(
+    "all"                => collect(RECOMPUTE_ATOMIC),
+    "strong"             => [:strong],
+    "weak"               => [:weak],
+    "grid"               => [:grid_cpu, :grid_gpu],
+    "grid-cpu"           => [:grid_cpu],
+    "grid-gpu"           => [:grid_gpu],
+    "fan"                => [:fan_cpu, :fan_free, :fan_waveguide],
+    "fan-cpu"            => [:fan_cpu],
+    "fan-free"           => [:fan_free],
+    "fan-waveguide"      => [:fan_waveguide],
+    "profile"            => [:profile_cpu, :profile_gpu, :profile_diffeqgpu, :profile_custom_fan],
+    "profile-cpu"        => [:profile_cpu],
+    "profile-gpu"        => [:profile_gpu],
+    "profile-diffeqgpu"  => [:profile_diffeqgpu],
+    "profile-custom-fan" => [:profile_custom_fan],
+)
+
+function print_benchmark_usage()
+    println("""
+    Usage: julia -t 16 benchmark.jl [--recompute[=<target>] ...]
+
+    With no flags, loads cached results from $(CACHE_FILE) and regenerates all PDF plots.
+    Targets can be passed as --recompute=<t>, --recompute-<t>, or --recompute <t> (combinable):
+
+      all                Recompute every benchmark and profiling suite
+      strong             Eigenray CPU strong scaling (Waveguide, Lloyd's Mirror, Free Space)
+      weak               Eigenray CPU weak scaling (Waveguide, Lloyd's Mirror, Free Space)
+      grid               Eigenray grid-density scaling: CPU + GPU (Waveguide & Free Space)
+      grid-cpu           Eigenray grid-density scaling: CPU only
+      grid-gpu           Eigenray grid-density scaling: GPU only (F64 & F32)
+      fan                All 3D dynamic ray-fan scaling suites (fan-cpu, fan-free, fan-waveguide)
+      fan-cpu            CPU massive 3D ray-fan strong & weak scaling
+      fan-free           Free-Space 3D ray-fan scaling (CPU vs. Custom CUDA vs. DiffEqGPU)
+      fan-waveguide      Waveguide 3D ray-fan scaling (CPU vs. Custom CUDA)
+      profile            All profiling suites (profile-cpu, profile-gpu, profile-diffeqgpu, profile-custom-fan)
+      profile-cpu        CPU stage, sampling, load skew, and GC/allocation profiling
+      profile-gpu        Custom CUDA eigenray pipeline profiling (CUDA + Nsight Compute)
+      profile-diffeqgpu  DiffEqGPU free-space 3D ray-fan profiling (CUDA + Nsight Compute)
+      profile-custom-fan Custom CUDA 3D ray-fan profiling: Free-Space & Waveguide (CUDA + Nsight Compute)
+    """)
+end
+
+if abspath(PROGRAM_FILE) == @__FILE__() && ("--help" in ARGS || "-h" in ARGS)
+    print_benchmark_usage()
+    exit(0)
+end
+
 using Plots
 using CUDA
 @isdefined(RayTracingGPU)       || include("ray_tracing_gpu.jl")
@@ -2380,255 +2442,136 @@ function compute_custom_fan_profile(;
 end
 
 function parse_recompute_flags(args)
-    recompute                   = false
-    recompute_gpu               = false
-    recompute_lloyd             = false
-    recompute_free              = false
-    recompute_free_strong       = false
-    recompute_weak              = false
-    recompute_fan               = false
-    recompute_profile_cpu       = false
-    recompute_profile_gpu       = false
-    recompute_profile_diffeqgpu  = false
-    recompute_profile_custom_fan = false
-    recompute_diffeqgpu          = false
-    recompute_waveguide_fan      = false
-
+    targets = Set{Symbol}()
     i = 1
     while i <= length(args)
         arg = args[i]
-        if arg == "--recompute-gpu" || arg == "--recompute=gpu"
-            recompute_gpu = true
-        elseif arg == "--recompute-lloyd" || arg == "--recompute=lloyd"
-            recompute_lloyd = true
-        elseif arg == "--recompute-free" || arg == "--recompute=free"
-            recompute_free = true
-        elseif arg == "--recompute-free-strong" || arg == "--recompute=free-strong"
-            recompute_free_strong = true
-        elseif arg == "--recompute-weak" || arg == "--recompute=weak"
-            recompute_weak = true
-        elseif arg == "--recompute-fan" || arg == "--recompute=fan"
-            recompute_fan = true
-        elseif arg == "--recompute-profile" || arg == "--recompute=profile"
-            recompute_profile_cpu        = true
-            recompute_profile_gpu        = true
-            recompute_profile_diffeqgpu  = true
-            recompute_profile_custom_fan = true
-        elseif arg == "--recompute-profile-cpu" || arg == "--recompute=profile-cpu"
-            recompute_profile_cpu = true
-        elseif arg == "--recompute-profile-gpu" || arg == "--recompute=profile-gpu"
-            recompute_profile_gpu = true
-        elseif arg == "--recompute-profile-diffeqgpu" || arg == "--recompute=profile-diffeqgpu"
-            recompute_profile_diffeqgpu = true
-        elseif arg == "--recompute-profile-custom-fan" || arg == "--recompute=profile-custom-fan"
-            recompute_profile_custom_fan = true
-        elseif arg == "--recompute-diffeqgpu" || arg == "--recompute=diffeqgpu"
-            recompute_diffeqgpu = true
-        elseif arg == "--recompute-waveguide-fan" || arg == "--recompute=waveguide-fan"
-            recompute_waveguide_fan = true
-        elseif arg == "--recompute"
-            if i < length(args) && args[i + 1] in ("lloyd", "gpu", "free", "free-strong", "weak", "fan", "profile", "profile-cpu", "profile-gpu", "profile-diffeqgpu", "profile-custom-fan", "diffeqgpu", "waveguide-fan", "all")
-                target = args[i + 1]
+        target_name = nothing
+        if arg == "--recompute"
+            if i < length(args) && !startswith(args[i + 1], "-")
+                target_name = args[i + 1]
                 i += 1
-                if target == "lloyd"
-                    recompute_lloyd = true
-                elseif target == "gpu"
-                    recompute_gpu = true
-                elseif target == "free"
-                    recompute_free = true
-                elseif target == "free-strong"
-                    recompute_free_strong = true
-                elseif target == "weak"
-                    recompute_weak = true
-                elseif target == "fan"
-                    recompute_fan = true
-                elseif target == "profile"
-                    recompute_profile_cpu        = true
-                    recompute_profile_gpu        = true
-                    recompute_profile_diffeqgpu  = true
-                    recompute_profile_custom_fan = true
-                elseif target == "profile-cpu"
-                    recompute_profile_cpu = true
-                elseif target == "profile-gpu"
-                    recompute_profile_gpu = true
-                elseif target == "profile-diffeqgpu"
-                    recompute_profile_diffeqgpu = true
-                elseif target == "profile-custom-fan"
-                    recompute_profile_custom_fan = true
-                elseif target == "diffeqgpu"
-                    recompute_diffeqgpu = true
-                elseif target == "waveguide-fan"
-                    recompute_waveguide_fan = true
-                else
-                    recompute = true
-                end
             else
-                recompute = true
+                target_name = "all"
             end
+        elseif startswith(arg, "--recompute=")
+            target_name = arg[length("--recompute=") + 1 : end]
+        elseif startswith(arg, "--recompute-")
+            target_name = arg[length("--recompute-") + 1 : end]
+        elseif arg == "--help" || arg == "-h"
+            print_benchmark_usage()
+            exit(0)
+        else
+            error("Unknown argument: `$arg`. Run with `--help` to list valid targets.")
+        end
+
+        if !isnothing(target_name)
+            syms = get(RECOMPUTE_TARGET_MAP, target_name, nothing)
+            if isnothing(syms)
+                valid = join(sort(collect(keys(RECOMPUTE_TARGET_MAP))), ", ")
+                error("Unknown recompute target: `$target_name`. Valid targets: $valid")
+            end
+            union!(targets, syms)
         end
         i += 1
     end
-    return (;
-        recompute, recompute_gpu, recompute_lloyd, recompute_free, recompute_free_strong,
-        recompute_weak, recompute_fan, recompute_profile_cpu, recompute_profile_gpu,
-        recompute_profile_diffeqgpu, recompute_profile_custom_fan, recompute_diffeqgpu,
-        recompute_waveguide_fan,
-    )
+    return targets
 end
 
 function load_or_compute(;
     cache_file::String = CACHE_FILE,
-    recompute::Bool = false,
-    recompute_gpu::Bool = false,
-    recompute_lloyd::Bool = false,
-    recompute_free::Bool = false,
-    recompute_free_strong::Bool = false,
-    recompute_weak::Bool = false,
-    recompute_fan::Bool = false,
-    recompute_profile::Bool = false,
-    recompute_profile_cpu::Bool = false,
-    recompute_profile_gpu::Bool = false,
-    recompute_profile_diffeqgpu::Bool = false,
-    recompute_profile_custom_fan::Bool = false,
-    recompute_diffeqgpu::Bool = false,
-    recompute_waveguide_fan::Bool = false,
+    targets::AbstractSet{Symbol} = Set{Symbol}(),
 )
-    recompute_profile_cpu        |= recompute_profile
-    recompute_profile_gpu        |= recompute_profile
-    recompute_profile_diffeqgpu  |= recompute_profile
-    recompute_profile_custom_fan |= recompute_profile
-
     has_cache = isfile(cache_file)
     cached    = has_cache ? deserialize(cache_file) : (;)
     get_c(k)  = haskey(cached, k) ? getfield(cached, k) : nothing
 
-    any_sub = recompute_gpu || recompute_lloyd || recompute_free || recompute_free_strong ||
-              recompute_weak || recompute_fan || recompute_profile_cpu || recompute_profile_gpu ||
-              recompute_profile_diffeqgpu || recompute_profile_custom_fan ||
-              recompute_diffeqgpu || recompute_waveguide_fan
-
-    if !recompute && !any_sub && has_cache
+    if isempty(targets) && has_cache
         println("Loading cached results from $cache_file")
         return cached
     end
 
-    if !recompute && any_sub
-        strong                = get_c(:strong)
-        scaling               = get_c(:scaling)
-        gpu_f64               = get_c(:gpu_f64)
-        gpu_f32               = get_c(:gpu_f32)
-        lloyd_strong          = get_c(:lloyd_strong)
-        free_strong           = get_c(:free_strong)
-        free_scaling          = get_c(:free_scaling)
-        free_gpu_f64          = get_c(:free_gpu_f64)
-        free_gpu_f32          = get_c(:free_gpu_f32)
-        waveguide_weak        = get_c(:waveguide_weak)
-        lloyd_weak            = get_c(:lloyd_weak)
-        free_weak             = get_c(:free_weak)
-        fan_strong            = get_c(:fan_strong)
-        fan_weak              = get_c(:fan_weak)
-        cpu_profile           = get_c(:cpu_profile)
-        gpu_profile           = get_c(:gpu_profile)
-        diffeqgpu_profile     = get_c(:diffeqgpu_profile)
-        custom_fan_profile    = get_c(:custom_fan_profile)
-        diffeqgpu_scaling     = get_c(:diffeqgpu_scaling)
-        waveguide_fan_scaling = get_c(:waveguide_fan_scaling)
+    run_all = isempty(targets) || all(t -> t in targets, RECOMPUTE_ATOMIC)
+    want(t::Symbol) = run_all || (t in targets)
 
-        if recompute_gpu
-            println("Keeping cached CPU results; recomputing GPU benchmarks...")
-            gpu_f64      = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float64) : nothing
-            gpu_f32      = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float32) : nothing
-            free_gpu_f64 = CUDA.functional() ? compute_gpu_scaling(; problem = "free",      T = Float64) : nothing
-            free_gpu_f32 = CUDA.functional() ? compute_gpu_scaling(; problem = "free",      T = Float32) : nothing
-        end
-        if recompute_lloyd
-            println("Keeping existing cache; recomputing Lloyd's mirror strong scaling...")
-            lloyd_strong = compute_strong_scaling(; problem = "lloyd")
-        end
-        if recompute_free_strong || recompute_free
-            println("Keeping existing cache; recomputing Free-Space CPU strong scaling...")
-            free_strong = compute_strong_scaling(; problem = "free")
-        end
-        if recompute_free
-            println("Keeping existing cache; recomputing Free-Space grid scaling (CPU + GPU)...")
-            free_scaling = compute_grid_scaling(; problem = "free")
-            if !recompute_gpu
-                free_gpu_f64 = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float64) : nothing
-                free_gpu_f32 = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float32) : nothing
-            end
-        end
-        if recompute_weak
-            println("Keeping existing cache; recomputing CPU weak scaling (Waveguide, Lloyd's Mirror, Free Space)...")
-            waveguide_weak = compute_weak_scaling(; problem = "waveguide")
-            lloyd_weak     = compute_weak_scaling(; problem = "lloyd")
-            free_weak      = compute_weak_scaling(; problem = "free")
-        end
-        if recompute_fan
-            println("Keeping existing cache; recomputing Single-Source Massive Ray-Fan strong & weak scaling...")
-            fan_strong = compute_fan_strong_scaling()
-            fan_weak   = compute_fan_weak_scaling()
-        end
-        if recompute_profile_cpu
-            println("Keeping existing cache; recomputing CPU profiling data...")
-            cpu_profile = compute_cpu_profile()
-        end
-        if recompute_profile_gpu
-            println("Keeping existing cache; recomputing GPU profiling data...")
-            gpu_profile = CUDA.functional() ? compute_gpu_profile() : nothing
-        end
-        if recompute_profile_diffeqgpu
-            println("Keeping existing cache; recomputing DiffEqGPU Free-Space Ray-Fan profiling (F64 & F32)...")
-            diffeqgpu_profile = CUDA.functional() ? compute_diffeqgpu_profile() : nothing
-        end
-        if recompute_profile_custom_fan
-            println("Keeping existing cache; recomputing Custom CUDA Ray-Fan profiling (Free-Space & Waveguide, F64 & F32)...")
-            custom_fan_profile = CUDA.functional() ? compute_custom_fan_profile() : nothing
-        end
-        if recompute_diffeqgpu
-            println("Keeping existing cache; recomputing Free-Space Ray-Fan scaling (CPU vs. Custom GPU vs. DiffEqGPU)...")
-            diffeqgpu_scaling = CUDA.functional() ? compute_diffeqgpu_ray_scaling() : nothing
-        end
-        if recompute_waveguide_fan
-            println("Keeping existing cache; recomputing Waveguide Ray-Fan scaling (CPU vs. Custom GPU)...")
-            waveguide_fan_scaling = CUDA.functional() ? compute_waveguide_ray_fan_scaling() : nothing
-        end
+    strong                = get_c(:strong)
+    scaling               = get_c(:scaling)
+    gpu_f64               = get_c(:gpu_f64)
+    gpu_f32               = get_c(:gpu_f32)
+    lloyd_strong          = get_c(:lloyd_strong)
+    free_strong           = get_c(:free_strong)
+    free_scaling          = get_c(:free_scaling)
+    free_gpu_f64          = get_c(:free_gpu_f64)
+    free_gpu_f32          = get_c(:free_gpu_f32)
+    waveguide_weak        = get_c(:waveguide_weak)
+    lloyd_weak            = get_c(:lloyd_weak)
+    free_weak             = get_c(:free_weak)
+    fan_strong            = get_c(:fan_strong)
+    fan_weak              = get_c(:fan_weak)
+    cpu_profile           = get_c(:cpu_profile)
+    gpu_profile           = get_c(:gpu_profile)
+    diffeqgpu_profile     = get_c(:diffeqgpu_profile)
+    custom_fan_profile    = get_c(:custom_fan_profile)
+    diffeqgpu_scaling     = get_c(:diffeqgpu_scaling)
+    waveguide_fan_scaling = get_c(:waveguide_fan_scaling)
 
-        results = (;
-            strong, scaling, gpu_f64, gpu_f32, lloyd_strong,
-            free_strong, free_scaling, free_gpu_f64, free_gpu_f32,
-            waveguide_weak, lloyd_weak, free_weak,
-            fan_strong, fan_weak,
-            cpu_profile, gpu_profile, diffeqgpu_profile, custom_fan_profile,
-            diffeqgpu_scaling, waveguide_fan_scaling,
-        )
-        serialize(cache_file, results)
-        println("Updated $cache_file")
-        return results
+    has_cuda = CUDA.functional()
+    if !has_cuda && any(want, (:grid_gpu, :fan_free, :fan_waveguide, :profile_gpu, :profile_diffeqgpu, :profile_custom_fan))
+        @warn "CUDA is not functional on this machine; skipping GPU benchmarks."
     end
 
-    strong                = compute_strong_scaling(; problem = "waveguide")
-    scaling               = compute_grid_scaling(; problem = "waveguide")
-    gpu_f64               = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float64) : nothing
-    gpu_f32               = CUDA.functional() ? compute_gpu_scaling(; problem = "waveguide", T = Float32) : nothing
-    lloyd_strong          = compute_strong_scaling(; problem = "lloyd")
-    free_strong           = compute_strong_scaling(; problem = "free")
-    free_scaling          = compute_grid_scaling(; problem = "free")
-    free_gpu_f64          = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float64) : nothing
-    free_gpu_f32          = CUDA.functional() ? compute_gpu_scaling(; problem = "free", T = Float32) : nothing
-    waveguide_weak        = compute_weak_scaling(; problem = "waveguide")
-    lloyd_weak            = compute_weak_scaling(; problem = "lloyd")
-    free_weak             = compute_weak_scaling(; problem = "free")
-    fan_strong            = compute_fan_strong_scaling()
-    fan_weak              = compute_fan_weak_scaling()
-    cpu_profile           = compute_cpu_profile()
-    gpu_profile           = CUDA.functional() ? compute_gpu_profile() : nothing
-    diffeqgpu_profile     = CUDA.functional() ? compute_diffeqgpu_profile() : nothing
-    custom_fan_profile    = CUDA.functional() ? compute_custom_fan_profile() : nothing
-    diffeqgpu_scaling     = CUDA.functional() ? compute_diffeqgpu_ray_scaling() : nothing
-    waveguide_fan_scaling = CUDA.functional() ? compute_waveguide_ray_fan_scaling() : nothing
-
-    if !CUDA.functional()
-        @warn "CUDA is not functional on this machine; skipping GPU benchmarks."
+    if want(:strong)
+        println("Recomputing Eigenray CPU strong scaling (Waveguide, Lloyd's Mirror, Free Space)...")
+        strong       = compute_strong_scaling(; problem = "waveguide")
+        lloyd_strong = compute_strong_scaling(; problem = "lloyd")
+        free_strong  = compute_strong_scaling(; problem = "free")
+    end
+    if want(:weak)
+        println("Recomputing Eigenray CPU weak scaling (Waveguide, Lloyd's Mirror, Free Space)...")
+        waveguide_weak = compute_weak_scaling(; problem = "waveguide")
+        lloyd_weak     = compute_weak_scaling(; problem = "lloyd")
+        free_weak      = compute_weak_scaling(; problem = "free")
+    end
+    if want(:grid_cpu)
+        println("Recomputing Eigenray CPU grid scaling (Waveguide & Free Space)...")
+        scaling      = compute_grid_scaling(; problem = "waveguide")
+        free_scaling = compute_grid_scaling(; problem = "free")
+    end
+    if want(:grid_gpu) && has_cuda
+        println("Recomputing Eigenray GPU grid scaling (Waveguide & Free Space, F64 & F32)...")
+        gpu_f64      = compute_gpu_scaling(; problem = "waveguide", T = Float64)
+        gpu_f32      = compute_gpu_scaling(; problem = "waveguide", T = Float32)
+        free_gpu_f64 = compute_gpu_scaling(; problem = "free",      T = Float64)
+        free_gpu_f32 = compute_gpu_scaling(; problem = "free",      T = Float32)
+    end
+    if want(:fan_cpu)
+        println("Recomputing CPU Massive 3D Ray-Fan strong & weak scaling...")
+        fan_strong = compute_fan_strong_scaling()
+        fan_weak   = compute_fan_weak_scaling()
+    end
+    if want(:fan_free) && has_cuda
+        println("Recomputing Free-Space 3D Ray-Fan scaling (CPU vs. Custom GPU vs. DiffEqGPU)...")
+        diffeqgpu_scaling = compute_diffeqgpu_ray_scaling()
+    end
+    if want(:fan_waveguide) && has_cuda
+        println("Recomputing Waveguide 3D Ray-Fan scaling (CPU vs. Custom GPU)...")
+        waveguide_fan_scaling = compute_waveguide_ray_fan_scaling()
+    end
+    if want(:profile_cpu)
+        println("Recomputing CPU profiling data...")
+        cpu_profile = compute_cpu_profile()
+    end
+    if want(:profile_gpu) && has_cuda
+        println("Recomputing Custom GPU eigenray profiling data...")
+        gpu_profile = compute_gpu_profile()
+    end
+    if want(:profile_diffeqgpu) && has_cuda
+        println("Recomputing DiffEqGPU Free-Space 3D Ray-Fan profiling (F64 & F32)...")
+        diffeqgpu_profile = compute_diffeqgpu_profile()
+    end
+    if want(:profile_custom_fan) && has_cuda
+        println("Recomputing Custom CUDA 3D Ray-Fan profiling (Free-Space & Waveguide, F64 & F32)...")
+        custom_fan_profile = compute_custom_fan_profile()
     end
 
     results = (;
@@ -2640,7 +2583,7 @@ function load_or_compute(;
         diffeqgpu_scaling, waveguide_fan_scaling,
     )
     serialize(cache_file, results)
-    println("Saved results to $cache_file")
+    println(has_cache && !run_all ? "Updated $cache_file" : "Saved results to $cache_file")
     return results
 end
 
@@ -3054,7 +2997,7 @@ function plot_free_space_ray_fan_scaling(res; prefix::String = "free_space_ray_f
     tp_d32 = res.gpu_counts ./ res.t_deq_f32
     all_tp = vcat(tp_cpu, tp_g64, tp_d64, tp_g32, tp_d32)
     tp_lo  = 10.0^floor(log10(minimum(all_tp) * 0.4))
-    tp_hi  = 10.0^ceil(log10(maximum(all_tp) * 2.5))
+    tp_hi  = 10.0^ceil(log10(maximum(all_tp) * 8.0))
 
     p2 = plot(
         res.cpu_counts, tp_cpu;
@@ -3604,6 +3547,77 @@ function plot_custom_fan_profile(cp; prefix::String = "custom_fan_profile")
     return (p1, p2, p3, p4, p5, p6)
 end
 
+function plot_ray_fan_roofline(dp, cp; filename::String = "ray_fan_roofline.pdf")
+    hw = cp.hw
+    ai_grid   = 10.0 .^ range(-2.0, 4.0; length = 300)
+    roof_fp64 = min.(hw.peak_bw_gbs .* ai_grid, hw.peak_fp64_gflops)
+    roof_fp32 = min.(hw.peak_bw_gbs .* ai_grid, hw.peak_fp32_gflops)
+    ridge64   = hw.peak_fp64_gflops / hw.peak_bw_gbs
+
+    p = plot(
+        ai_grid, roof_fp32;
+        xscale = :log10, yscale = :log10,
+        lw = 1.6, ls = :dash, color = :gray60,
+        label = @sprintf("FP32 Roof (%.1f TFLOP/s)", hw.peak_fp32_gflops / 1e3),
+        xlabel = "Arithmetic Intensity [FLOP / Byte]",
+        ylabel = "Performance [GFLOP/s]",
+        xlims = (1e-2, 1e4),
+        ylims = (1e-1, hw.peak_fp32_gflops * 4.0),
+        title = "3D Ray-Fan Roofline (Free Space & Waveguide)\nF64 (filled) vs. F32 (open), BW = $(round(Int, hw.peak_bw_gbs)) GB/s",
+        legend = :topleft,
+        size = A4_WIDE_SIZE, A4_STYLE...,
+        legendfontsize = 7, top_margin = 5Plots.mm,
+    )
+    plot!(p, ai_grid, roof_fp64; lw = 2.2, color = :black,
+          label = @sprintf("FP64 Roof (%.0f GFLOP/s)", hw.peak_fp64_gflops))
+    vline!(p, [ridge64]; ls = :dot, color = :gray40,
+           label = @sprintf("FP64 ridge (%.2f F/B)", ridge64))
+
+    # Free-space & waveguide ray-fan kernels: Custom CUDA DP5 (Free & WG), DiffEqGPU GPUTsit5, and pack
+    entries = (
+        (label = "Free DP5",  marker = :circle,    color = PAL_BLUE,
+         ai64 = cp.f64.ai[1], gf64 = cp.f64.gflops[1],
+         ai32 = cp.f32.ai[1], gf32 = cp.f32.gflops[1],
+         xm64 = 1.40, ym64 = 0.20, al64 = :left,
+         xm32 = 1.45, ym32 = 1.10, al32 = :left),
+        (label = "WG DP5",    marker = :utriangle, color = PAL_AMBER,
+         ai64 = cp.f64.ai[2], gf64 = cp.f64.gflops[2],
+         ai32 = cp.f32.ai[2], gf32 = cp.f32.gflops[2],
+         xm64 = 1.40, ym64 = 0.50, al64 = :left,
+         xm32 = 1.55, ym32 = 0.42, al32 = :left),
+        (label = "GPUTsit5",  marker = :diamond,   color = PAL_CORAL,
+         ai64 = dp.f64.ai[2], gf64 = dp.f64.gflops[2],
+         ai32 = dp.f32.ai[2], gf32 = dp.f32.gflops[2],
+         xm64 = 0.60, ym64 = 0.14, al64 = :center,
+         xm32 = 0.90, ym32 = 2.80, al32 = :center),
+        (label = "pack",      marker = :square,    color = PAL_TEAL,
+         ai64 = dp.f64.ai[1], gf64 = dp.f64.gflops[1],
+         ai32 = dp.f32.ai[1], gf32 = dp.f32.gflops[1],
+         xm64 = 1.25, ym64 = 0.25, al64 = :center,
+         xm32 = 0.85, ym32 = 0.10, al32 = :center),
+    )
+
+    for e in entries
+        ai64 = clamp(e.ai64, 1.5e-2, 7e3)
+        gf64 = clamp(e.gf64, 1.5e-1, hw.peak_fp64_gflops * 1.1)
+        ai32 = clamp(e.ai32, 1.5e-2, 7e3)
+        gf32 = clamp(e.gf32, 1.5e-1, hw.peak_fp32_gflops * 1.1)
+
+        plot!(p, [ai64, ai32], [gf64, gf32]; ls = :dot, lw = 1.2, color = e.color, label = false)
+        scatter!(p, [ai64], [gf64]; marker = e.marker, ms = 6, color = e.color,
+                 markerstrokecolor = :black, markerstrokewidth = 0.8, label = false)
+        scatter!(p, [ai32], [gf32]; marker = e.marker, ms = 6, color = :white,
+                 markerstrokecolor = e.color, markerstrokewidth = 1.6, label = false)
+        annotate!(p, ai64 * e.xm64, gf64 * e.ym64,
+                  text("$(e.label) (64)", 7, "Computer Modern", e.al64, e.color))
+        annotate!(p, ai32 * e.xm32, gf32 * e.ym32,
+                  text("$(e.label) (32)", 7, "Computer Modern", e.al32, e.color))
+    end
+
+    savefig(p, filename)
+    return p
+end
+
 function plot_waveguide_ray_fan_scaling(res; prefix::String = "waveguide_ray_fan")
     sub = res.g == 0.0 ?
         "(\$H = $(round(Int, res.H))\\,\\mathrm{m}\$, $(res.dev_name))" :
@@ -3664,22 +3678,8 @@ function plot_waveguide_ray_fan_scaling(res; prefix::String = "waveguide_ray_fan
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__()
-    flags   = parse_recompute_flags(ARGS)
-    results = load_or_compute(;
-        recompute                    = flags.recompute,
-        recompute_gpu                = flags.recompute_gpu,
-        recompute_lloyd              = flags.recompute_lloyd,
-        recompute_free               = flags.recompute_free,
-        recompute_free_strong        = flags.recompute_free_strong,
-        recompute_weak               = flags.recompute_weak,
-        recompute_fan                = flags.recompute_fan,
-        recompute_profile_cpu        = flags.recompute_profile_cpu,
-        recompute_profile_gpu        = flags.recompute_profile_gpu,
-        recompute_profile_diffeqgpu  = flags.recompute_profile_diffeqgpu,
-        recompute_profile_custom_fan = flags.recompute_profile_custom_fan,
-        recompute_diffeqgpu          = flags.recompute_diffeqgpu,
-        recompute_waveguide_fan      = flags.recompute_waveguide_fan,
-    )
+    targets = parse_recompute_flags(ARGS)
+    results = load_or_compute(; targets = targets)
 
     strong                = haskey(results, :strong)                ? results.strong                : nothing
     scaling               = haskey(results, :scaling)               ? results.scaling               : nothing
@@ -3702,103 +3702,98 @@ if abspath(PROGRAM_FILE) == @__FILE__()
     diffeqgpu_scaling     = haskey(results, :diffeqgpu_scaling)     ? results.diffeqgpu_scaling     : nothing
     waveguide_fan_scaling = haskey(results, :waveguide_fan_scaling) ? results.waveguide_fan_scaling : nothing
 
-    any_subset = flags.recompute_lloyd || flags.recompute_free || flags.recompute_free_strong ||
-                 flags.recompute_weak || flags.recompute_fan || flags.recompute_profile_cpu ||
-                 flags.recompute_profile_gpu || flags.recompute_profile_diffeqgpu ||
-                 flags.recompute_profile_custom_fan || flags.recompute_diffeqgpu ||
-                 flags.recompute_waveguide_fan
-    show_all   = !any_subset || flags.recompute || flags.recompute_gpu
+    show_all      = isempty(targets) || all(t -> t in targets, RECOMPUTE_ATOMIC)
+    show_if(ts...) = show_all || any(t -> t in targets, ts)
 
-    if show_all && !isnothing(strong)
-        p_spd = plot_strong_scaling(strong)
-        display(p_spd)
+    if show_if(:strong) && !isnothing(strong)
+        display(plot_strong_scaling(strong))
     end
-    if show_all && !isnothing(scaling)
-        p_scl = plot_grid_scaling(scaling; gpu_f64 = gpu_f64, gpu_f32 = gpu_f32)
-        display(p_scl)
+    if show_if(:strong) && !isnothing(lloyd_strong)
+        display(plot_strong_scaling(
+            lloyd_strong;
+            title = "Lloyd's Mirror Strong Scaling (8 cores / 16 threads)",
+            savepath = "lloyds_mirror_speedup.pdf",
+        ))
     end
-    if (show_all || flags.recompute_free || flags.recompute_free_strong) && !isnothing(free_strong)
-        p_free_spd = plot_strong_scaling(
+    if show_if(:strong) && !isnothing(free_strong)
+        display(plot_strong_scaling(
             free_strong;
             title = "Free-Space Strong Scaling (8 cores / 16 threads)",
             savepath = "free_space_speedup.pdf",
-        )
-        display(p_free_spd)
+        ))
     end
-    if (show_all || flags.recompute_free) && !isnothing(free_scaling)
-        p_free = plot_grid_scaling(
+    if show_if(:weak) && !isnothing(waveguide_weak)
+        for p in plot_weak_scaling(waveguide_weak; title = "Waveguide Weak Scaling", prefix = "waveguide_weak_scaling")
+            display(p)
+        end
+    end
+    if show_if(:weak) && !isnothing(lloyd_weak)
+        for p in plot_weak_scaling(lloyd_weak; title = "Lloyd's Mirror Weak Scaling", prefix = "lloyds_mirror_weak_scaling")
+            display(p)
+        end
+    end
+    if show_if(:weak) && !isnothing(free_weak)
+        for p in plot_weak_scaling(free_weak; title = "Free-Space Weak Scaling", prefix = "free_space_weak_scaling")
+            display(p)
+        end
+    end
+    if show_if(:grid_cpu, :grid_gpu) && !isnothing(scaling)
+        display(plot_grid_scaling(scaling; gpu_f64 = gpu_f64, gpu_f32 = gpu_f32))
+    end
+    if show_if(:grid_cpu, :grid_gpu) && !isnothing(free_scaling)
+        display(plot_grid_scaling(
             free_scaling;
             gpu_f64 = free_gpu_f64,
             gpu_f32 = free_gpu_f32,
             title = "Free-Space Grid Scaling: CPU vs. GPU",
             savepath = "free_space_scaling.pdf",
-        )
-        display(p_free)
+        ))
     end
-    if (show_all || flags.recompute_lloyd) && !isnothing(lloyd_strong)
-        p_lloyd = plot_strong_scaling(
-            lloyd_strong;
-            title = "Lloyd's Mirror Strong Scaling (8 cores / 16 threads)",
-            savepath = "lloyds_mirror_speedup.pdf",
-        )
-        display(p_lloyd)
-    end
-    if (show_all || flags.recompute_weak) && !isnothing(waveguide_weak)
-        for p in plot_weak_scaling(waveguide_weak; title = "Waveguide Weak Scaling", prefix = "waveguide_weak_scaling")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_weak) && !isnothing(lloyd_weak)
-        for p in plot_weak_scaling(lloyd_weak; title = "Lloyd's Mirror Weak Scaling", prefix = "lloyds_mirror_weak_scaling")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_weak) && !isnothing(free_weak)
-        for p in plot_weak_scaling(free_weak; title = "Free-Space Weak Scaling", prefix = "free_space_weak_scaling")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_fan) && !isnothing(fan_strong)
-        p_fan_strong = plot_strong_scaling(
+    if show_if(:fan_cpu) && !isnothing(fan_strong)
+        display(plot_strong_scaling(
             fan_strong;
             title = "Ray-Fan Strong Scaling ($(fan_strong.n_rays) rays, 8C / 16T)",
             savepath = "fan_strong_scaling.pdf",
-        )
-        display(p_fan_strong)
+        ))
     end
-    if (show_all || flags.recompute_fan) && !isnothing(fan_weak)
+    if show_if(:fan_cpu) && !isnothing(fan_weak)
         for p in plot_weak_scaling(fan_weak; title = "Ray-Fan Weak Scaling", prefix = "fan_weak_scaling")
             display(p)
         end
     end
-    if (show_all || flags.recompute_profile_cpu) && !isnothing(cpu_profile)
-        for p in plot_cpu_profile(cpu_profile; prefix = "cpu_profile")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_profile_gpu) && !isnothing(gpu_profile)
-        for p in plot_gpu_profile(gpu_profile; prefix = "gpu_profile")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_profile_diffeqgpu) && !isnothing(diffeqgpu_profile)
-        for p in plot_diffeqgpu_profile(diffeqgpu_profile; prefix = "diffeqgpu_profile")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_profile_custom_fan) && !isnothing(custom_fan_profile)
-        for p in plot_custom_fan_profile(custom_fan_profile; prefix = "custom_fan_profile")
-            display(p)
-        end
-    end
-    if (show_all || flags.recompute_diffeqgpu) && !isnothing(diffeqgpu_scaling)
+    if show_if(:fan_free) && !isnothing(diffeqgpu_scaling)
         for p in plot_free_space_ray_fan_scaling(diffeqgpu_scaling; prefix = "free_space_ray_fan")
             display(p)
         end
     end
-    if (show_all || flags.recompute_waveguide_fan) && !isnothing(waveguide_fan_scaling)
+    if show_if(:fan_waveguide) && !isnothing(waveguide_fan_scaling)
         for p in plot_waveguide_ray_fan_scaling(waveguide_fan_scaling; prefix = "waveguide_ray_fan")
             display(p)
         end
+    end
+    if show_if(:profile_cpu) && !isnothing(cpu_profile)
+        for p in plot_cpu_profile(cpu_profile; prefix = "cpu_profile")
+            display(p)
+        end
+    end
+    if show_if(:profile_gpu) && !isnothing(gpu_profile)
+        for p in plot_gpu_profile(gpu_profile; prefix = "gpu_profile")
+            display(p)
+        end
+    end
+    if show_if(:profile_diffeqgpu) && !isnothing(diffeqgpu_profile)
+        for p in plot_diffeqgpu_profile(diffeqgpu_profile; prefix = "diffeqgpu_profile")
+            display(p)
+        end
+    end
+    if show_if(:profile_custom_fan) && !isnothing(custom_fan_profile)
+        for p in plot_custom_fan_profile(custom_fan_profile; prefix = "custom_fan_profile")
+            display(p)
+        end
+    end
+    if (show_if(:profile_diffeqgpu) || show_if(:profile_custom_fan)) &&
+       !isnothing(diffeqgpu_profile) && !isnothing(custom_fan_profile)
+        display(plot_ray_fan_roofline(diffeqgpu_profile, custom_fan_profile;
+                                      filename = "ray_fan_roofline.pdf"))
     end
 end

@@ -141,11 +141,6 @@ end
 
     return vcat(dx, dp)
 end
-
-# OPT (State size): Packing `(phase, n_caustics, prev_sign)` into `u[19:21]` forces `Tsit5`
-# to integrate, error-estimate, and interpolate 3 zero-derivative components on every stage.
-# Storing them in a lightweight per-integrator aux struct shrinks `u` from SVector{21} to
-# SVector{18} (~14% less ODE arithmetic and smaller integrator cache).
 @inline function ray_rhs(u::SVector{21}, env, t)
     x       = SVector(u[1],  u[2],  u[3])
     p       = SVector(u[4],  u[5],  u[6])
