@@ -120,11 +120,17 @@ function compare_field(
     z_s::Union{Nothing, Real} = nothing,
     clims::Tuple{Real, Real} = (30, 90),
     err_clims::Union{Nothing, Tuple{Real, Real}} = nothing,
+    err_floor::Real = -160.0,
     prefix::Union{Nothing, AbstractString} = nothing,
 )
     TL_exact = -20.0 .* log10.(4π .* abs.(u_exact))
     TL_ray   = -20.0 .* log10.(4π .* abs.(u_ray))
-    TL_err   = abs.(TL_ray .- TL_exact)
+
+    # Relative error on linear magnitudes, then converted to dB
+    mag_exact = abs.(u_exact)
+    mag_ray   = abs.(u_ray)
+    rel_lin   = abs.(mag_ray .- mag_exact) ./ mag_exact
+    rel_dB    = 20.0 .* log10.(max.(rel_lin, eps(Float64)))   # floor exact zeros
 
     valid_u = isfinite.(u_exact) .& isfinite.(u_ray)
     if any(valid_u)
@@ -135,56 +141,56 @@ function compare_field(
         max_u_err, rel_l2 = NaN, NaN
     end
 
-    valid_tl = isfinite.(TL_err)
-    if any(valid_tl)
-        med_tl_err = median(TL_err[valid_tl])
-        max_tl_err = maximum(TL_err[valid_tl])
+    valid_rel = isfinite.(rel_lin)
+    if any(valid_rel)
+        med_rel = median(rel_lin[valid_rel])
+        max_rel = maximum(rel_lin[valid_rel])
     else
-        med_tl_err, max_tl_err = NaN, NaN
+        med_rel, max_rel = NaN, NaN
     end
+    to_dB(x) = isfinite(x) ? 20.0 * log10(max(x, eps(Float64))) : NaN
 
-    # Autoscale to the measured error so sub-dB differences are visible.
-    error_clims = isnothing(err_clims) ?
-        (0.0, isfinite(max_tl_err) && max_tl_err > 0 ? max_tl_err : eps(Float64)) :
-        err_clims
-
-    # Rescale to O(1) so colorbar ticks stay short and don't overlap the title
-    err_hi = error_clims[2]
-    exp10  = (isfinite(err_hi) && err_hi > 0) ? floor(Int, log10(err_hi)) : 0
-    if exp10 <= -2 || exp10 >= 3
-        scale       = 10.0^(-exp10)
-        tl_err_plot = TL_err .* scale
-        clims_plot  = (error_clims[1] * scale, error_clims[2] * scale)
-        cb_title    = "\n\$|\\Delta\\mathrm{TL}|\$ [\$10^{$(exp10)}\$ dB]"
-    else
-        tl_err_plot = TL_err
-        clims_plot  = error_clims
-        cb_title    = "\n" * raw"$|\Delta\mathrm{TL}|$ [dB]"
-    end
     println("=== $name ===")
-    println("  Complex pressure rel L2 error : ", rel_l2)
-    println("  Complex pressure max |Δu|     : ", max_u_err)
-    println("  TL median |ΔTL| [dB]          : ", med_tl_err)
-    println("  TL max    |ΔTL| [dB]          : ", max_tl_err)
+    println("  Complex pressure rel L2 error   : ", rel_l2)
+    println("  Complex pressure max |Δu|       : ", max_u_err)
+    println("  Median rel. |p| error [lin, dB] : ", med_rel, ", ", to_dB(med_rel))
+    println("  Max    rel. |p| error [lin, dB] : ", max_rel, ", ", to_dB(max_rel))
+
+    # Colorbar runs from err_floor to the largest error; lower values get the bottom color
+    error_clims = if isnothing(err_clims)
+        vals = rel_dB[isfinite.(rel_dB)]
+        hi   = isempty(vals) ? err_floor + 20 : max(ceil(maximum(vals)), err_floor + 20)
+        (Float64(err_floor), Float64(hi))
+    else
+        Float64.(err_clims)
+    end
+    rel_dB_plot = clamp.(rel_dB, error_clims[1], error_clims[2])
+
+    span      = error_clims[2] - error_clims[1]
+    tick_step = span <= 50 ? 10.0 : 20.0
+    tick_vals = collect(error_clims[1]:tick_step:error_clims[2])
+    tick_labs = string.(round.(Int, tick_vals))
+    tick_labs[1] = "≤ " * tick_labs[1]
 
     p_ex = plot_tl(r, z, TL_exact; clims = clims, z_s = z_s, title = "$name — Analytical TL")
     p_ray = plot_tl(r, z, TL_ray; clims = clims, z_s = z_s, title = "$name — Eigenray TL")
 
     p_err = heatmap(
-        r, z, tl_err_plot;
+        r, z, rel_dB_plot;
         yflip = true,
         widen = false,
-        clims = clims_plot,
+        clims = error_clims,
+        colorbar_ticks = (tick_vals, tick_labs),
         color = :inferno,
         xlabel = raw"Range $r$ [m]",
         ylabel = raw"Depth $z$ [m]",
-        colorbar_title = cb_title,
+        colorbar_title = "\nRelative error [dB]",
         colorbar_titlefontsize = 9,
         colorbar_tickfontsize = 8,
-        title = "$name — \$|\\Delta\\mathrm{TL}|\$",
+        title = "$name — relative |p| error",
         size = A4_HEATMAP_SIZE,
         A4_STYLE...,
-        right_margin = 10Plots.mm,
+        right_margin = 13Plots.mm,
     )
 
     if !isnothing(prefix)
@@ -194,13 +200,14 @@ function compare_field(
     end
 
     stats = (
-        rel_l2 = rel_l2,
-        max_u_err = max_u_err,
-        med_tl_err = med_tl_err,
-        max_tl_err = max_tl_err,
-        u_exact = u_exact,
-        u_ray = u_ray,
-        TL_err = TL_err,
+        rel_l2      = rel_l2,
+        max_u_err   = max_u_err,
+        med_rel_err = med_rel,
+        max_rel_err = max_rel,
+        u_exact     = u_exact,
+        u_ray       = u_ray,
+        rel_err     = rel_lin,
+        rel_err_dB  = rel_dB,
     )
     return (p_ex, p_ray, p_err), stats
 end
@@ -565,9 +572,28 @@ if abspath(PROGRAM_FILE) == @__FILE__() || isinteractive()
             line_z = ens_dB[i], lw = 1.5,
             clims = clims_dB, color = :viridis)
     end
+    
     hline!(p2, [H], color = :black, lw = 1.8)
-    savefig(p2, "rays.pdf")
-    display(p2)
+    ylims!(p2, (0.0, H))   # same depth range as the SSP panel
+
+    # ------ Thin sound speed profile panel (depth on y, speed on x) ------
+    z_ssp = range(0.0, H, length = 200)
+    c_ssp = [sound_speed(model, SVector(0.0, 0.0, zz)) for zz in z_ssp]
+    c_lo, c_hi = extrema(c_ssp)
+
+    p_ssp = plot(c_ssp, z_ssp;
+            yflip = true, ylims = (0.0, H), legend = false,
+            lw = 1.8, color = PAL_BLUE,
+            xlabel = raw"$c$ [m/s]", title = "SSP",
+            xticks = round.(Int, range(c_lo, c_hi, length = 3)),
+            A4_STYLE...,
+            xrotation = 45, tickfontsize = 7)
+
+    p_fan = plot(p_ssp, p2;
+            layout = grid(1, 2, widths = [0.18, 0.82]),
+            size = (600, 315))
+    savefig(p_fan, "rays.pdf")
+    display(p_fan)
 
     println("3. tolerance sweep (t = $t_check s)")
     tols      = [1e-2, 1e-4, 1e-6, 1e-8]
